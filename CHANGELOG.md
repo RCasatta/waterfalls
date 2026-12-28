@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `GET /tx/{txid}/merkle-proof` returns the proof of inclusion of a transaction in its block, in
+  the format of the Esplora API.
+
 ## [0.11.0] - 2026-12-28
 
 ### Added

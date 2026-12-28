@@ -1,7 +1,10 @@
 use crate::{
     be,
     fetch::Client,
-    server::{derivation_cache::DerivationCache, sign::sign_response, Error, State},
+    server::{
+        derivation_cache::DerivationCache, merkle_proof::MerkleProof, sign::sign_response, Error,
+        State,
+    },
     store::Store,
     AddressesRequest, DescriptorRequest, Family, LastUsedIndexResponse, TxSeen, WaterfallRequest,
     WaterfallResponse, V,
@@ -367,6 +370,10 @@ pub async fn route(
                     let result = tx.serialize();
                     immutable_resp(result, "application/octet-stream")
                 }
+                (Some(""), Some("tx"), Some(v), Some("merkle-proof"), None) => {
+                    let txid = crate::be::Txid::from_str(v).map_err(|_| Error::InvalidTxid)?;
+                    handle_merkle_proof(state, client, txid).await
+                }
                 (Some(""), Some("block"), Some(v), Some("header"), None) => {
                     let block_hash = BlockHash::from_str(v).map_err(|_| Error::InvalidBlockHash)?;
                     let header = client
@@ -720,7 +727,9 @@ fn error_resp(status: StatusCode, error: &Error) -> Resp {
 fn error_status(error: &Error) -> StatusCode {
     match error {
         Error::CannotDecrypt => StatusCode::UNPROCESSABLE_ENTITY,
-        Error::CannotFindTx | Error::CannotFindBlockHeader => StatusCode::NOT_FOUND,
+        Error::CannotFindTx | Error::TxNotConfirmed | Error::CannotFindBlockHeader => {
+            StatusCode::NOT_FOUND
+        }
         Error::WrongNetwork
         | Error::CannotParseHeight
         | Error::InvalidTxid
@@ -751,6 +760,49 @@ fn error_status(error: &Error) -> StatusCode {
         }
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
+}
+
+async fn handle_merkle_proof(
+    state: &Arc<State>,
+    client: &NodeClient,
+    txid: crate::be::Txid,
+) -> Result<Resp, Error> {
+    // a single `within`, to have one permit and one deadline for both the requests
+    let block = client
+        .within(|node| async move {
+            let Some(block_hash) = node.tx_block_hash(txid).await? else {
+                return Ok(None);
+            };
+            let block = node.block_txids(block_hash).await?;
+            Ok::<_, anyhow::Error>(Some((block_hash, block)))
+        })
+        .await?
+        .map_err(|e| match e.downcast_ref() {
+            Some(crate::fetch::Error::TxNotFound(_, _)) => Error::CannotFindTx,
+            _ => {
+                log::warn!("Cannot get the block of tx {txid}, error: {e:?}");
+                Error::NodeUnavailable
+            }
+        })?;
+    let (block_hash, block) = block.ok_or(Error::TxNotConfirmed)?;
+
+    // The node may be ahead of the index, or return the stale block of a coinbase reorged out.
+    if state.block_hash(block.height).await != Some(block_hash) {
+        return Err(Error::TxNotConfirmed);
+    }
+
+    let proof = MerkleProof::new(&block, &txid).ok_or_else(|| {
+        log::error!("tx {txid} is not in its block {block_hash}");
+        Error::NodeUnavailable
+    })?;
+    let json = serde_json::to_string(&proof).map_err(|e| Error::String(e.to_string()))?;
+    any_resp(
+        json.into_bytes(),
+        StatusCode::OK,
+        Some("application/json"),
+        Some(state.cache_control_seconds),
+        None,
+    )
 }
 
 async fn handle_single_address(state: &Arc<State>, address: &be::Address) -> Result<Resp, Error> {

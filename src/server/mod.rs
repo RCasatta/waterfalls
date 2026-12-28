@@ -215,7 +215,8 @@ pub struct Arguments {
     pub node_disable_conn_pool: bool,
 
     /// Maximum number of requests the HTTP handlers (`POST /tx`, `/tx/<txid>/raw`,
-    /// `/block/<hash>/header`, `/fee-estimates`) make to the node at the same time, the others wait.
+    /// `/tx/<txid>/merkle-proof`, `/block/<hash>/header`, `/fee-estimates`) make to the node at
+    /// the same time, the others wait.
     /// Default is 8: bitcoind queues 16 RPC requests by default (`-rpcworkqueue`), shared with
     /// block indexing and mempool sync.
     #[arg(env, long)]
@@ -791,6 +792,8 @@ pub enum Error {
     CannotParseHeight,
     InvalidTxid,
     CannotFindTx,
+    /// The transaction is in the mempool, or in a block which isn't in the indexed chain.
+    TxNotConfirmed,
     InvalidBlockHash,
     CannotFindBlockHeader,
     DBOpen(String),
