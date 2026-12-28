@@ -18,6 +18,7 @@ use crate::{
         Mempool,
     },
     store::{AnyStore, BlockMeta},
+    threads::blocks::within_reorg_window,
     ScriptHash, Timestamp,
 };
 use age::x25519::Identity;
@@ -59,6 +60,11 @@ pub struct State {
 
     pub derivation_cache: Mutex<DerivationCache>,
 
+    /// Blocks deeper than this can't be reorged out, the server lacks the data to roll them back.
+    /// With 0 there is no such depth: the option says nothing on how deep a reorg can be, and the
+    /// in-memory store can roll back every block.
+    pub reorg_data_keep_heights: u32,
+
     /// One permit per core, held while deriving scripts on the blocking thread pool.
     pub derivation_permits: Arc<Semaphore>,
 
@@ -92,6 +98,7 @@ impl State {
             cache_control_seconds: config.cache_control_seconds,
             server_timing: config.server_timing,
             derivation_cache: Mutex::new(DerivationCache::new(config.derivation_cache_capacity)),
+            reorg_data_keep_heights: config.reorg_data_keep_heights,
             derivation_permits: Arc::new(Semaphore::new(
                 std::thread::available_parallelism().map_or(1, |cores| cores.get()),
             )),
@@ -109,6 +116,20 @@ impl State {
     /// It must be granted if returned tip is `Some(x)`, `self.block_hash_ts.get(x)` is some.
     pub async fn tip_height(&self) -> Option<u32> {
         (self.blocks_hash_ts.lock().await.len() as u32).checked_sub(1)
+    }
+
+    /// Whether a block is too deep to be reorged out: the server doesn't keep the data to roll it
+    /// back. `None` if the block isn't in the indexed chain, checked together with the depth
+    /// because a reorg between the two would make a stale block final.
+    pub async fn is_final(&self, height: u32, block_hash: BlockHash) -> Option<bool> {
+        let blocks_hash_ts = self.blocks_hash_ts.lock().await;
+        let (indexed_hash, _) = blocks_hash_ts.get(height as usize)?;
+        if *indexed_hash != block_hash {
+            return None;
+        }
+        let tip = (blocks_hash_ts.len() as u32).checked_sub(1)?;
+        let keep_heights = self.reorg_data_keep_heights;
+        Some(keep_heights > 0 && !within_reorg_window(tip, height, keep_heights))
     }
 
     pub async fn tip(&self) -> Option<crate::BlockMeta> {
@@ -395,6 +416,7 @@ pub struct StateConfig {
     pub cache_control_seconds: u32,
     pub server_timing: bool,
     pub derivation_cache_capacity: usize,
+    pub reorg_data_keep_heights: u32,
     pub subscription_limits: SubscriptionLimits,
 }
 

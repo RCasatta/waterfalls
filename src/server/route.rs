@@ -3414,6 +3414,7 @@ mod tests {
                 cache_control_seconds: 5,
                 server_timing: false,
                 derivation_cache_capacity: 1000,
+                reorg_data_keep_heights: 6,
                 subscription_limits: crate::server::SubscriptionLimits {
                     max_active_subscriptions,
                     max_scripts_per_subscription,

@@ -287,7 +287,11 @@ pub async fn index(
 /// Whether a block at `height` is close enough to `node_tip` that reorg data must be kept
 /// for it, i.e. it would still be within the retention window of `reorg_data_keep_heights`
 /// recent heights once the tip is reached.
-fn within_reorg_window(node_tip: u32, height: u32, reorg_data_keep_heights: u32) -> bool {
+pub(crate) fn within_reorg_window(
+    node_tip: u32,
+    height: u32,
+    reorg_data_keep_heights: u32,
+) -> bool {
     node_tip.saturating_sub(height) < reorg_data_keep_heights
 }
 
@@ -625,6 +629,7 @@ mod reorg_tests {
                 cache_control_seconds: 5,
                 server_timing: false,
                 derivation_cache_capacity: 1000,
+                reorg_data_keep_heights: 6,
                 subscription_limits: SubscriptionLimits {
                     max_active_subscriptions: 100,
                     max_scripts_per_subscription: 100,

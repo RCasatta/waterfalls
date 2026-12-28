@@ -343,6 +343,15 @@ impl Arguments {
         })
     }
 
+    /// See `Arguments::reorg_data_keep_heights`, which exists only with the `db` feature.
+    fn reorg_data_keep_heights(&self) -> u32 {
+        #[cfg(feature = "db")]
+        if let Some(keep_heights) = self.reorg_data_keep_heights {
+            return keep_heights;
+        }
+        DEFAULT_REORG_DATA_KEEP_HEIGHTS
+    }
+
     /// See [`Arguments::max_node_requests`].
     fn max_node_requests(&self) -> usize {
         self.max_node_requests.unwrap_or(DEFAULT_MAX_NODE_REQUESTS)
@@ -850,8 +859,7 @@ fn get_store(args: &Arguments) -> Result<AnyStore, Error> {
                 &path,
                 args.shared_db_cache_mb,
                 args.enable_db_statistics,
-                args.reorg_data_keep_heights
-                    .unwrap_or(DEFAULT_REORG_DATA_KEEP_HEIGHTS),
+                args.reorg_data_keep_heights(),
                 args.allow_legacy_script_hash,
             )
             .map_err(|e| Error::DBOpen(format!("{e:?}")))?;
@@ -895,6 +903,7 @@ pub async fn inner_main(
     }
 
     let store = get_store(&args)?;
+    let in_memory = matches!(store, AnyStore::Mem(_));
 
     let key = args.server_key.clone().unwrap_or_else(Identity::generate);
 
@@ -936,6 +945,11 @@ pub async fn inner_main(
             cache_control_seconds: args.cache_control_seconds,
             server_timing: args.server_timing,
             derivation_cache_capacity: args.derivation_cache_capacity,
+            reorg_data_keep_heights: if in_memory {
+                0
+            } else {
+                args.reorg_data_keep_heights()
+            },
             subscription_limits: SubscriptionLimits {
                 max_active_subscriptions: args
                     .max_active_subscriptions
@@ -962,12 +976,7 @@ pub async fn inner_main(
         last_report: Instant::now(),
     }));
 
-    #[cfg(feature = "db")]
-    let reorg_data_keep_heights = args
-        .reorg_data_keep_heights
-        .unwrap_or(DEFAULT_REORG_DATA_KEEP_HEIGHTS);
-    #[cfg(not(feature = "db"))]
-    let reorg_data_keep_heights = DEFAULT_REORG_DATA_KEEP_HEIGHTS;
+    let reorg_data_keep_heights = args.reorg_data_keep_heights();
 
     let mut h1 = {
         let state = state.clone();
