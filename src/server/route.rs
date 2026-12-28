@@ -773,7 +773,18 @@ async fn handle_merkle_proof(
             let Some(block_hash) = node.tx_block_hash(txid).await? else {
                 return Ok(None);
             };
-            let block = node.block_txids(block_hash).await?;
+            let cached = state.block_txids_cache.lock().await.get(&block_hash);
+            let block = match cached {
+                Some(block) => block,
+                None => {
+                    let block = Arc::new(node.block_txids(block_hash).await?);
+                    // caching it would keep failing the retries once the node recovers
+                    anyhow::ensure!(block.tx.contains(&txid), "not in its block {block_hash}");
+                    let mut cache = state.block_txids_cache.lock().await;
+                    cache.add(block_hash, block.clone());
+                    block
+                }
+            };
             Ok::<_, anyhow::Error>(Some((block_hash, block)))
         })
         .await?
@@ -787,6 +798,7 @@ async fn handle_merkle_proof(
     let (block_hash, block) = block.ok_or(Error::TxNotConfirmed)?;
 
     // The node may be ahead of the index, or return the stale block of a coinbase reorged out.
+    // Cached blocks may have become stale too.
     if state.block_hash(block.height).await != Some(block_hash) {
         return Err(Error::TxNotConfirmed);
     }
@@ -3119,6 +3131,72 @@ mod tests {
         assert_eq!(node.started(), 1);
     }
 
+    /// The txids of a block are requested once for all its transactions, and a cached block is
+    /// still checked against the indexed chain.
+    #[tokio::test]
+    async fn merkle_proofs_reuse_block_txids() {
+        use crate::server::merkle_proof::BlockTxidsCache;
+
+        let hash = |n: u8| BlockHash::from_str(&format!("{n:064x}")).unwrap();
+        let (tx_a, tx_b) = (format!("{:064x}", 0xa), format!("{:064x}", 0xb));
+        // the same body answers both the request of the tx and the one of the block
+        let body = format!(
+            r#"{{"blockhash":"{}","height":1,"tx":["{tx_a}","{tx_b}"]}}"#,
+            hash(1)
+        );
+        // permits for all the requests, to have the answers without delay
+        let node = spawn_fake_node(body, true).await;
+        node.hold.as_ref().unwrap().add_permits(100);
+        let (server_addr, state) = spawn_route_server(&node, 8, Duration::from_millis(300)).await;
+        let get = |txid: &str| reqwest::get(format!("http://{server_addr}/tx/{txid}/merkle-proof"));
+        let block = |height, n| crate::store::BlockMeta::new(height, hash(n), 0);
+        state.set_hash_ts(&block(0, 0)).await;
+
+        // the block isn't indexed yet
+        let response = get(&tx_a).await.unwrap();
+        assert_eq!(response.status(), 404);
+        assert!(!response.headers().contains_key(CACHE_CONTROL));
+        assert_eq!(response.text().await.unwrap(), "TxNotConfirmed");
+        assert_eq!(node.started(), 2);
+
+        state.set_hash_ts(&block(1, 1)).await;
+        for (pos, txid, sibling) in [(0, &tx_a, &tx_b), (1, &tx_b, &tx_a)] {
+            let response = get(txid).await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()[CACHE_CONTROL], "public, max-age=5");
+            assert_eq!(
+                response.text().await.unwrap(),
+                format!(r#"{{"block_height":1,"merkle":["{sibling}"],"pos":{pos}}}"#)
+            );
+        }
+        // one more request for each tx, none for the block
+        assert_eq!(node.started(), 4);
+
+        // a block without the requested tx is an inconsistent answer of the node, it's not cached
+        *state.block_txids_cache.lock().await = BlockTxidsCache::new(2);
+        for started in [6, 8] {
+            assert_eq!(get(&"c".repeat(64)).await.unwrap().status(), 503);
+            assert_eq!(node.started(), started);
+        }
+
+        // the block is reorged out
+        assert_eq!(get(&tx_a).await.unwrap().status(), 200);
+        state.set_hash_ts(&block(1, 2)).await;
+        assert_eq!(get(&tx_a).await.unwrap().status(), 404);
+
+        for status in [500, 503] {
+            node.set_status(status);
+            let response = get(&tx_a).await.unwrap();
+            assert_eq!(response.status(), 503);
+            assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        }
+        node.set_status(404);
+        let response = get(&tx_a).await.unwrap();
+        assert_eq!(response.status(), 404);
+        assert_eq!(response.text().await.unwrap(), "CannotFindTx");
+        assert_eq!(get("abc").await.unwrap().status(), 400);
+    }
+
     #[tokio::test]
     async fn refused_subscriptions_have_their_status() {
         let desc = be::Descriptor::from_str(TESTNET_DESC, Network::LiquidTestnet).unwrap();
@@ -3466,6 +3544,7 @@ mod tests {
                 cache_control_seconds: 5,
                 server_timing: false,
                 derivation_cache_capacity: 1000,
+                block_txids_cache_capacity: 100,
                 subscription_limits: crate::server::SubscriptionLimits {
                     max_active_subscriptions,
                     max_scripts_per_subscription,

@@ -625,6 +625,7 @@ mod reorg_tests {
                 cache_control_seconds: 5,
                 server_timing: false,
                 derivation_cache_capacity: 1000,
+                block_txids_cache_capacity: 100,
                 subscription_limits: SubscriptionLimits {
                     max_active_subscriptions: 100,
                     max_scripts_per_subscription: 100,

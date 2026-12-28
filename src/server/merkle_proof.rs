@@ -1,7 +1,38 @@
+use std::sync::Arc;
+
 use bitcoin::hashes::{sha256d, Hash, HashEngine};
+use elements::BlockHash;
+use lrumap::LruHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::{be::Txid, fetch::BlockTxids};
+use crate::{be::Txid, cache_counter, fetch::BlockTxids};
+
+/// A LRU cache of the txids of a block, reused for the proofs of transactions of the same block.
+///
+/// An entry never changes, as the block hash commits to it, but its block may be reorged out:
+/// users must check that the block is in the indexed chain on hits too.
+pub struct BlockTxidsCache {
+    cache: LruHashMap<BlockHash, Arc<BlockTxids>>,
+}
+
+impl BlockTxidsCache {
+    /// Panics if `capacity` is less than 2, a requirement of [`LruHashMap`].
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            cache: LruHashMap::new(capacity),
+        }
+    }
+
+    pub fn add(&mut self, block_hash: BlockHash, block: Arc<BlockTxids>) {
+        self.cache.push(block_hash, block);
+    }
+
+    pub fn get(&mut self, block_hash: &BlockHash) -> Option<Arc<BlockTxids>> {
+        let block = self.cache.get(block_hash).cloned();
+        cache_counter("block_txids_cache", block.is_some());
+        block
+    }
+}
 
 /// Proof of inclusion of a transaction in a block, in the format of the Esplora API.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -52,6 +83,18 @@ fn hash_pair(left: &Txid, right: &Txid) -> Txid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_txids_cache_evicts_over_capacity() {
+        let hash = |n: u8| BlockHash::from_byte_array([n; 32]);
+        let mut cache = BlockTxidsCache::new(2);
+        for n in [1, 2, 3] {
+            let (height, tx) = (n.into(), vec![]);
+            cache.add(hash(n), Arc::new(BlockTxids { height, tx }));
+            assert_eq!(cache.get(&hash(n)).unwrap().height, height);
+        }
+        assert!(cache.get(&hash(1)).is_none());
+    }
 
     #[test]
     fn merkle_branch_gives_the_root() {

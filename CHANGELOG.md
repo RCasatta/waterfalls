@@ -10,7 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `GET /tx/{txid}/merkle-proof` returns the proof of inclusion of a transaction in its block, in
-  the format of the Esplora API.
+  the format of the Esplora API. The txids of the last blocks used are cached in memory, to serve
+  other transactions of the same blocks without requesting them to the node again.
+- `--block-txids-cache-capacity` (`BLOCK_TXIDS_CACHE_CAPACITY`, default 100, minimum 2) sets for
+  how many blocks the txids are cached.
 
 ## [0.11.0] - 2026-12-28
 

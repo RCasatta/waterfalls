@@ -46,6 +46,8 @@ pub(crate) use subscription::SubscriptionEvent;
 
 /// See [`Arguments::max_node_requests`]
 const DEFAULT_MAX_NODE_REQUESTS: usize = 8;
+/// See [`Arguments::block_txids_cache_capacity`]
+const DEFAULT_BLOCK_TXIDS_CACHE_CAPACITY: usize = 100;
 const DEFAULT_MAX_TXS_SEEN: usize = 25;
 /// See [`Arguments::write_stall_timeout_seconds`]
 const DEFAULT_WRITE_STALL_TIMEOUT_SECONDS: u64 = 30;
@@ -176,6 +178,12 @@ pub struct Arguments {
     #[arg(env, long, default_value = "1000000")]
     pub derivation_cache_capacity: usize,
 
+    /// Maximum number of blocks whose txids are cached, to serve `/tx/<txid>/merkle-proof` for
+    /// other transactions of the same blocks. Default is 100: at 32 bytes per txid it's about
+    /// 13 MB with blocks of 4000 transactions, and about 50 MB at worst. Minimum is 2.
+    #[arg(env, long)]
+    pub block_txids_cache_capacity: Option<usize>,
+
     /// Maximum number of concurrently active SSE subscriptions. Default is 5000.
     #[arg(env, long)]
     pub max_active_subscriptions: Option<usize>,
@@ -287,6 +295,10 @@ impl std::fmt::Debug for Arguments {
             .field("add_cors", &self.add_cors)
             .field("server_timing", &self.server_timing)
             .field("derivation_cache_capacity", &self.derivation_cache_capacity)
+            .field(
+                "block_txids_cache_capacity",
+                &self.block_txids_cache_capacity,
+            )
             .field("max_active_subscriptions", &self.max_active_subscriptions)
             .field(
                 "max_scripts_per_subscription",
@@ -343,6 +355,12 @@ impl Arguments {
                 .max_paths
                 .saturating_mul(route::MAX_ADDRESSES as usize)
         })
+    }
+
+    /// See [`Arguments::block_txids_cache_capacity`].
+    fn block_txids_cache_capacity(&self) -> usize {
+        self.block_txids_cache_capacity
+            .unwrap_or(DEFAULT_BLOCK_TXIDS_CACHE_CAPACITY)
     }
 
     /// See [`Arguments::max_node_requests`].
@@ -410,6 +428,10 @@ impl Arguments {
         } else if self.max_node_requests == Some(0) {
             Err(Error::String(
                 "Max node requests must be greater than 0".to_string(),
+            ))
+        } else if self.block_txids_cache_capacity() < 2 {
+            Err(Error::String(
+                "Block txids cache capacity must be at least 2".to_string(),
             ))
         } else if self.request_timeout_seconds == 0 {
             Err(Error::String(
@@ -579,6 +601,32 @@ mod argument_tests {
             ..valid
         };
         assert!(args.is_valid().is_err());
+    }
+
+    #[test]
+    fn block_txids_cache_capacity_must_be_at_least_two() {
+        let valid = Arguments {
+            rpc_user_password: Some("user:pass".to_string()),
+            request_timeout_seconds: 1,
+            ..Default::default()
+        };
+        assert!(valid.is_valid().is_ok());
+        assert_eq!(valid.block_txids_cache_capacity(), 100);
+
+        let args = Arguments {
+            block_txids_cache_capacity: Some(2),
+            ..valid.clone()
+        };
+        assert!(args.is_valid().is_ok());
+        assert_eq!(args.block_txids_cache_capacity(), 2);
+
+        for capacity in [0, 1] {
+            let args = Arguments {
+                block_txids_cache_capacity: Some(capacity),
+                ..valid.clone()
+            };
+            assert!(args.is_valid().is_err());
+        }
     }
 
     #[test]
@@ -940,6 +988,7 @@ pub async fn inner_main(
             cache_control_seconds: args.cache_control_seconds,
             server_timing: args.server_timing,
             derivation_cache_capacity: args.derivation_cache_capacity,
+            block_txids_cache_capacity: args.block_txids_cache_capacity(),
             subscription_limits: SubscriptionLimits {
                 max_active_subscriptions: args
                     .max_active_subscriptions

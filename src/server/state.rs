@@ -11,6 +11,7 @@ use std::{
 use crate::{
     server::{
         derivation_cache::DerivationCache,
+        merkle_proof::BlockTxidsCache,
         subscription::{
             SubscriptionError, SubscriptionEvent, SubscriptionId, SubscriptionReceiver,
             Subscriptions,
@@ -59,6 +60,8 @@ pub struct State {
 
     pub derivation_cache: Mutex<DerivationCache>,
 
+    pub block_txids_cache: Mutex<BlockTxidsCache>,
+
     /// One permit per core, held while deriving scripts on the blocking thread pool.
     pub derivation_permits: Arc<Semaphore>,
 
@@ -92,6 +95,7 @@ impl State {
             cache_control_seconds: config.cache_control_seconds,
             server_timing: config.server_timing,
             derivation_cache: Mutex::new(DerivationCache::new(config.derivation_cache_capacity)),
+            block_txids_cache: Mutex::new(BlockTxidsCache::new(config.block_txids_cache_capacity)),
             derivation_permits: Arc::new(Semaphore::new(
                 std::thread::available_parallelism().map_or(1, |cores| cores.get()),
             )),
@@ -395,6 +399,7 @@ pub struct StateConfig {
     pub cache_control_seconds: u32,
     pub server_timing: bool,
     pub derivation_cache_capacity: usize,
+    pub block_txids_cache_capacity: usize,
     pub subscription_limits: SubscriptionLimits,
 }
 
