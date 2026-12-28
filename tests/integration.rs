@@ -714,6 +714,11 @@ async fn head_matches_get(test_env: &waterfalls::test_env::TestEnv) {
 
 #[cfg(feature = "test_env")]
 async fn do_test(test_env: waterfalls::test_env::TestEnv) {
+    let unknown = "00".repeat(32);
+    let path = format!("/tx/{unknown}/raw");
+    let response = test_env.client().get_path(&path).await.unwrap();
+    assert_eq!(response, (404, "CannotFindTx".to_string()));
+
     use bitcoin::sign_message::MessageSignature;
     use elements::{bitcoin::secp256k1, AddressParams};
     use elements_miniscript::{ConfidentialDescriptor, DescriptorPublicKey};

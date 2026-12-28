@@ -170,6 +170,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request, reducing the resources a refused request uses.
 - The mempool sync treats a non-200 answer of the node's REST mempool as an error, instead of
   parsing its body, which an error body that is valid JSON turned into an empty mempool.
+- `/tx/<txid>/raw` answers HTTP 404 `CannotFindTx` for a transaction the node does not know, as
+  documented, and HTTP 503 `NodeUnavailable` with `Retry-After: 1` when the request to the node
+  fails. Both were HTTP 500 `CannotFindTx`: clients could not tell a transaction that does not
+  exist from a node failure, nor that only the latter is worth retrying.
 
 ### Removed
 

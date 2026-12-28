@@ -357,7 +357,11 @@ pub async fn route(
                             log::warn!(
                                 "Cannot find tx, is the node running and txindex=1 ? error: {e:?}"
                             );
-                            return Err(Error::CannotFindTx);
+                            // a failing node must not be reported as a tx that does not exist
+                            return Err(match e.downcast_ref() {
+                                Some(crate::fetch::Error::TxNotFound(_, _)) => Error::CannotFindTx,
+                                _ => Error::NodeUnavailable,
+                            });
                         }
                     };
                     let result = tx.serialize();
@@ -708,6 +712,7 @@ fn error_resp(status: StatusCode, error: &Error) -> Resp {
 fn error_status(error: &Error) -> StatusCode {
     match error {
         Error::CannotDecrypt => StatusCode::UNPROCESSABLE_ENTITY,
+        Error::CannotFindTx => StatusCode::NOT_FOUND,
         Error::WrongNetwork
         | Error::CannotParseHeight
         | Error::InvalidTxid
@@ -3273,6 +3278,26 @@ mod tests {
             assert_eq!(response.status(), 503);
             assert_eq!(response.headers()["retry-after"], "1");
         }
+    }
+
+    /// Only a tx the node does not know is a 404: a client can take it as not existing, and must
+    /// not when the node is failing.
+    #[tokio::test]
+    async fn unknown_tx_is_not_a_node_failure() {
+        let node = spawn_fake_node(String::new(), false).await;
+        let (server_addr, _) = spawn_route_server(&node, 1, Duration::from_secs(5)).await;
+        let url = format!("http://{server_addr}/tx/{}/raw", "00".repeat(32));
+
+        node.set_status(404);
+        let response = reqwest::get(&url).await.unwrap();
+        assert_eq!(response.status(), 404);
+        assert_eq!(response.text().await.unwrap(), "CannotFindTx");
+
+        node.set_status(500);
+        let response = reqwest::get(&url).await.unwrap();
+        assert_eq!(response.status(), 503);
+        assert_eq!(response.headers()["retry-after"], "1");
+        assert_eq!(response.text().await.unwrap(), "NodeUnavailable");
     }
 
     /// The deadline includes the wait for a permit: with every permit held, a request gives up
