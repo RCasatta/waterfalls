@@ -373,6 +373,10 @@ pub async fn route(
                     // caching purposes.
                     immutable_resp(result, "application/octet-stream")
                 }
+                (Some(""), Some("tx"), Some(v), Some("status"), None) => {
+                    let txid = crate::be::Txid::from_str(v).map_err(|_| Error::InvalidTxid)?;
+                    handle_tx_status(state, client, txid, network.into()).await
+                }
                 (Some(""), Some("tx"), Some(v), Some("merkle-proof"), None) => {
                     let txid = crate::be::Txid::from_str(v).map_err(|_| Error::InvalidTxid)?;
                     handle_merkle_proof(state, client, txid).await
@@ -786,6 +790,76 @@ fn confirmed_json_resp(state: &State, json: String, is_final: bool) -> Result<Re
     }
     let cache = Some(state.cache_control_seconds);
     any_resp(body, StatusCode::OK, Some(content), cache, None)
+}
+
+async fn handle_tx_status(
+    state: &Arc<State>,
+    client: &NodeClient,
+    txid: crate::be::Txid,
+    family: Family,
+) -> Result<Resp, Error> {
+    /// In the format of the Esplora API
+    #[derive(Serialize, Default)]
+    struct TxStatus {
+        confirmed: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        block_height: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        block_hash: Option<BlockHash>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        block_time: Option<u32>,
+    }
+
+    // a single `within`, to have one permit and one deadline for all the requests
+    let block = client
+        .within(|node| async move {
+            let mut stale = None;
+            loop {
+                let Some(block_hash) = node.tx_block_hash(txid).await? else {
+                    return Ok(None);
+                };
+                if let Some(header) = node.block_header_json(block_hash, family).await? {
+                    return Ok::<_, anyhow::Error>(Some(header));
+                }
+                // The block is stale. If it was reorged out between the two requests, the
+                // transaction may be in the mempool or in another block now, so ask again. If the
+                // block is the same it's a coinbase, or a transaction conflicting with the chain.
+                if stale == Some(block_hash) {
+                    let source = format!("stale block {block_hash}");
+                    return Err(crate::fetch::Error::TxNotFound(source, txid).into());
+                }
+                stale = Some(block_hash);
+            }
+        })
+        .await?
+        .map_err(|e| tx_block_error(txid, e))?;
+
+    // A block not indexed yet is not reported, to never return a height above the tip of the server
+    let is_final = match &block {
+        Some(b) => state.is_final(b.height, b.hash).await,
+        None => None,
+    };
+    let status = match block {
+        Some(b) if is_final.is_some() => TxStatus {
+            confirmed: true,
+            block_height: Some(b.height),
+            block_hash: Some(b.hash),
+            block_time: Some(b.time),
+        },
+        _ => TxStatus::default(),
+    };
+    let json = serde_json::to_string(&status).map_err(|e| Error::String(e.to_string()))?;
+    match is_final {
+        Some(is_final) => confirmed_json_resp(state, json, is_final),
+        None => {
+            let content = Some("application/json");
+            let mut response = any_resp(json.into_bytes(), StatusCode::OK, content, None, None)?;
+            // a cached response would hide the confirmation, or the eviction from the mempool
+            let no_store = header::HeaderValue::from_static("no-store");
+            response.headers_mut().insert(CACHE_CONTROL, no_store);
+            Ok(response)
+        }
+    }
 }
 
 async fn handle_merkle_proof(
@@ -2964,6 +3038,14 @@ mod tests {
     }
 
     async fn spawn_fake_node(body: String, hold: bool) -> FakeNode {
+        spawn_fake_node_with(move |_| body.clone(), hold).await
+    }
+
+    /// `body` gives the body of the response from the request, in lowercase.
+    async fn spawn_fake_node_with(
+        body: impl Fn(&str) -> String + Send + Sync + 'static,
+        hold: bool,
+    ) -> FakeNode {
         use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2974,6 +3056,7 @@ mod tests {
         let in_flight = Arc::new(AtomicUsize::new(0));
         let max_in_flight = Arc::new(AtomicUsize::new(0));
         let hold = hold.then(|| Arc::new(tokio::sync::Semaphore::new(0)));
+        let body = Arc::new(body);
         let node = FakeNode {
             addr,
             started: started.clone(),
@@ -3019,6 +3102,7 @@ mod tests {
                         None => tokio::time::sleep(Duration::from_millis(100)).await,
                     }
                     in_flight.fetch_sub(1, Ordering::SeqCst);
+                    let body = body(&String::from_utf8_lossy(&req).to_lowercase());
                     let response = format!(
                         "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         status.load(Ordering::SeqCst),
@@ -3144,6 +3228,84 @@ mod tests {
             assert_eq!(response.unwrap().status(), 200);
         }
         assert_eq!(node.started(), 1);
+    }
+
+    #[tokio::test]
+    async fn tx_status_checks_the_indexed_chain() {
+        let hash = |n: u8| BlockHash::from_str(&format!("{n:064x}")).unwrap();
+        // 0xa is in the mempool, 0xb in block 1, 0xc in a stale block, and 0xd in a block becoming
+        // stale after the first request, which moves it to the mempool
+        let path = |n: u8| format!("/rest/tx/{n:064x}.json");
+        let moved = std::sync::atomic::AtomicBool::new(false);
+        let node = spawn_fake_node_with(
+            move |req| {
+                let in_block = |n: u8| format!(r#"{{"blockhash":"{}"}}"#, hash(n));
+                if req.contains(&path(0xb)) {
+                    in_block(1)
+                } else if req.contains(&path(0xc))
+                    || req.contains(&path(0xd))
+                        && !moved.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    in_block(2)
+                } else if req.contains("/rest/tx/") {
+                    "{}".to_string()
+                } else if req.contains(&hash(1).to_string()) {
+                    format!(r#"[{{"hash":"{}","height":1,"time":7}}]"#, hash(1))
+                } else {
+                    "[]".to_string()
+                }
+            },
+            true,
+        )
+        .await;
+        node.hold.as_ref().unwrap().add_permits(100);
+        let (server_addr, state) = spawn_route_server(&node, 8, Duration::from_millis(300)).await;
+        let get = |txid: String| async move {
+            let url = format!("http://{server_addr}/tx/{txid}/status");
+            let response = reqwest::get(url).await.unwrap();
+            let status = response.status().as_u16();
+            let cache = response.headers().get(CACHE_CONTROL).cloned();
+            let body = response.text().await.unwrap();
+            let cache = cache.map(|c| c.to_str().unwrap().to_string());
+            (status, body, cache)
+        };
+        let tx = |n: u8| get(format!("{n:064x}"));
+        let block = |height, n| crate::store::BlockMeta::new(height, hash(n), 0);
+        let no_store = Some("no-store".to_string());
+        let unconfirmed = (200, r#"{"confirmed":false}"#.to_string(), no_store.clone());
+        let not_found = (404, "CannotFindTx".to_string(), no_store.clone());
+
+        assert_eq!(tx(0xa).await, unconfirmed);
+        assert_eq!(tx(0xc).await, not_found);
+        assert_eq!(tx(0xd).await, unconfirmed);
+
+        // the node is ahead of the index
+        state.set_hash_ts(&block(0, 0)).await;
+        assert_eq!(tx(0xb).await, unconfirmed);
+
+        // cached for long only when the block is too deep to be reorged out
+        let confirmed = |cache: &str| {
+            let block_hash = hash(1);
+            let body = format!(
+                r#"{{"confirmed":true,"block_height":1,"block_hash":"{block_hash}","block_time":7}}"#
+            );
+            (200, body, Some(cache.to_string()))
+        };
+        for tip in 1..=6 {
+            state.set_hash_ts(&block(tip, tip as u8)).await;
+            assert_eq!(tx(0xb).await, confirmed("public, max-age=5"));
+        }
+        state.set_hash_ts(&block(7, 7)).await;
+        assert_eq!(tx(0xb).await, confirmed(IMMUTABLE_CACHE_CONTROL));
+
+        for status in [500, 503] {
+            node.set_status(status);
+            let unavailable = (503, "NodeUnavailable".to_string(), no_store.clone());
+            assert_eq!(tx(0xb).await, unavailable);
+        }
+        node.set_status(404);
+        assert_eq!(tx(0xb).await, not_found);
+        assert_eq!(get("abc".to_string()).await.0, 400);
     }
 
     /// The txids of a block are requested once for all its transactions, and a cached block is

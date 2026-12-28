@@ -283,7 +283,7 @@ impl Client {
                 .with_context(|| format!("failing for {url}"))?;
             let status = resp.status();
             if status == 404 {
-                log::warn!("block header json {hash} returned 404, reorg happened");
+                log::debug!("block header json {hash} returned 404, not in the best chain");
                 return Ok(None);
             } else if status == 503 {
                 log::warn!(
@@ -301,7 +301,7 @@ impl Client {
             let header = match header.pop() {
                 Some(header) => header,
                 None => {
-                    log::warn!("block header {hash} returned no header, reorg happened");
+                    log::debug!("block header {hash} returned no header, not in the best chain");
                     return Ok(None);
                 }
             };
@@ -613,6 +613,8 @@ pub struct Empty {}
 #[derive(Deserialize, Debug, Clone)]
 pub struct HeaderJson {
     pub hash: BlockHash,
+    pub height: u32,
+    pub time: u32,
     pub nextblockhash: Option<BlockHash>,
 }
 

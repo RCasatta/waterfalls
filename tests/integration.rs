@@ -1387,6 +1387,67 @@ async fn do_test_last_used_index(test_env: waterfalls::test_env::TestEnv) {
 
 #[cfg(feature = "test_env")]
 #[tokio::test]
+async fn tx_status_bitcoin() {
+    let _ = env_logger::try_init();
+    do_test_tx_status(launch_memory(Family::Bitcoin).await).await;
+}
+
+#[cfg(feature = "test_env")]
+#[tokio::test]
+async fn tx_status_elements() {
+    let _ = env_logger::try_init();
+    do_test_tx_status(launch_memory(Family::Elements).await).await;
+}
+
+#[cfg(feature = "test_env")]
+async fn do_test_tx_status(test_env: waterfalls::test_env::TestEnv) {
+    let client = test_env.client();
+    let status = |txid: be::Txid| async move {
+        let path = format!("/tx/{txid}/status");
+        client.get_path(&path).await.unwrap()
+    };
+    let not_found = (404, "CannotFindTx".to_string());
+    let unconfirmed = (200, r#"{"confirmed":false}"#.to_string());
+    let assert_confirmed = |(code, body): (u16, String), block: elements::BlockHash| async move {
+        assert_eq!(code, 200, "{body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["confirmed"], true);
+        assert_eq!(json["block_hash"], block.to_string());
+        let path = format!("/block-height/{}", json["block_height"]);
+        assert_eq!(client.get_path(&path).await.unwrap().1, block.to_string());
+        let time = match client.header(block).await.unwrap() {
+            be::BlockHeader::Bitcoin(header) => header.time,
+            be::BlockHeader::Elements(header) => header.time,
+        };
+        assert_eq!(json["block_time"], time);
+    };
+
+    assert_eq!(status(be::Txid::all_zeros()).await, not_found);
+
+    // known right after the broadcast, without waiting for the mempool sync
+    let address = test_env.get_new_address(None);
+    let txid = test_env.send_to(&address, 100_000);
+    assert_eq!(status(txid).await, unconfirmed);
+
+    let stale = test_env.node_generate(1).await[0];
+    let coinbase = test_env.block_txids(stale)[0];
+    assert_confirmed(status(txid).await, stale).await;
+    assert_confirmed(status(coinbase).await, stale).await;
+
+    // the transaction goes back to the mempool, the coinbase is only in the stale block
+    test_env.invalidate_block(stale);
+    assert_eq!(status(txid).await, unconfirmed);
+    assert_eq!(status(coinbase).await, not_found);
+
+    let new = test_env.node_generate(2).await[0];
+    assert_confirmed(status(txid).await, new).await;
+    assert_eq!(status(coinbase).await, not_found);
+
+    test_env.shutdown().await;
+}
+
+#[cfg(feature = "test_env")]
+#[tokio::test]
 async fn merkle_proof_bitcoin() {
     let _ = env_logger::try_init();
     do_test_merkle_proof(launch_memory(Family::Bitcoin).await).await;

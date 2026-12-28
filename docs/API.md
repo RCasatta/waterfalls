@@ -348,6 +348,35 @@ Returns the raw transaction data.
 
 **Response:** Binary transaction data (application/octet-stream)
 
+### Get Transaction Status
+```
+GET /tx/{txid}/status
+```
+Returns whether a transaction is confirmed and in which block, in the format of the Esplora API.
+
+**Parameters:**
+- `txid` (string): Transaction ID
+
+**Response (JSON):**
+```json
+{
+  "confirmed": true,
+  "block_height": 102,
+  "block_hash": "<hash>",
+  "block_time": 1798468297
+}
+```
+
+An unconfirmed transaction has only `"confirmed": false`. A transaction in a block the server has
+not indexed yet is unconfirmed, so `block_height` is never above the tip of the server.
+
+The status comes from the node: a transaction is found right after its broadcast, while the
+waterfalls endpoints return it from the next mempool sync. An unconfirmed status is not cacheable, a
+confirmed one is as the [merkle proof](#get-transaction-merkle-proof).
+
+Returns 404 with `CannotFindTx` if the transaction is neither in the chain nor in the mempool of
+the node. Esplora returns an unconfirmed status instead.
+
 ### Get Transaction Merkle Proof
 ```
 GET /tx/{txid}/merkle-proof
@@ -530,7 +559,7 @@ Common error conditions:
 - `InvalidTx`: Malformed transaction in the `POST /tx` body (not valid UTF-8 or hex, or not a transaction)
 - `InvalidTxid`: Malformed transaction ID
 - `InvalidBlockHash`: Malformed block hash
-- `CannotFindTx` (404): The node does not know the transaction
+- `CannotFindTx` (404): The node does not know the transaction, or for `/tx/{txid}/status` it has it only in a stale block
 - `TxNotConfirmed` (404): The transaction has no merkle proof, because it's in the mempool or in a block which isn't in the indexed chain
 - `CannotFindBlockHeader` (404): The node does not know the block
 - `NodeUnavailable` (503): a `/tx/{txid}/...` endpoint or `/block/{hash}/header` got no answer from the node in time, for example while it answers 503 busy or starting, or found it failing; retry later, with `Retry-After: 1`

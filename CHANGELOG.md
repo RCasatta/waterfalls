@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `GET /tx/{txid}/status` returns whether a transaction is confirmed and its block, in the format of
+  the Esplora API. It's asked to the node, so a transaction is found right after its broadcast,
+  before the mempool is synced. Unlike Esplora, an unknown transaction is a 404.
 - `GET /tx/{txid}/merkle-proof` returns the proof of inclusion of a transaction in its block, in
   the format of the Esplora API. The txids of the last blocks used are cached in memory, to serve
   other transactions of the same blocks without requesting them to the node again.
