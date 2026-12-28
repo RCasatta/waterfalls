@@ -7,11 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-28
+
 ### Added
 
-- The prometheus `/metrics` endpoint exposes again the `process_*` metrics (CPU time, resident
-  and virtual memory, open file descriptors, threads, start time) on Linux, used by the
-  Grafana dashboard.
+- `GET /v1/subscribe?descriptor=<descriptor>` opens a Server-Sent Events stream notifying when
+  a descriptor may have new activity, on mempool transactions, new blocks and reorgs. The
+  watched range grows as scans find higher used indexes. `--max-active-subscriptions`
+  (`MAX_ACTIVE_SUBSCRIPTIONS`, default 5000) and `--max-scripts-per-subscription`
+  (`MAX_SCRIPTS_PER_SUBSCRIPTION`, default 2000) bound the subscriptions: over the first the
+  request is refused with HTTP 503 and `Retry-After: 10`, over the second with HTTP 400.
+- `GET /fee-estimates` returns the fee estimates of the node in sat/vB by confirmation target,
+  cached for 30 seconds.
+- Bitcoin testnet4 support, `--network bitcoin-testnet4`, listening on port 3107 by default.
+- `HEAD` requests are answered like the corresponding `GET`, without the body. They returned 404.
+- `--rpc-user-password-file` (`RPC_USER_PASSWORD_FILE`) reads the node RPC credentials from a
+  file, such as the node cookie file.
+- `--zmq-endpoint` (`ZMQ_ENDPOINT`) subscribes to the raw transactions of the node, to have them
+  already cached when syncing the mempool.
+- `--server-timing` (`SERVER_TIMING`) adds a `Server-Timing` header with the total processing
+  time to the responses of the descriptor endpoint.
+- `--node-disable-conn-pool` (`NODE_DISABLE_CONN_POOL`) opens a new connection for every request
+  to the node, for nodes behind a proxy that would pin a kept-alive connection to a backend.
+- `--header-read-timeout-seconds` (`HEADER_READ_TIMEOUT_SECONDS`, default 10) closes connections
+  that are too slow sending the request headers.
+- `--mempool-sleep-between-cycles-ms` (`MEMPOOL_SLEEP_BETWEEN_CYCLES_MS`, default 500) sets the
+  delay between mempool syncs, which was 1 second.
+- `--reorg-data-keep-heights` (`REORG_DATA_KEEP_HEIGHTS`, default 6) sets for how many recent
+  blocks the data needed to roll them back is kept in the database.
+- Prometheus metrics for subscription notifications, unique descriptors, highest used index of
+  descriptors, new mempool transactions and duration of the mempool requests to the node.
+- Multi-arch (amd64 and arm64) Docker images published as `blockstream/waterfalls`.
 - `waterfalls_connection_errors_total{kind="incomplete_message"}` counts the connections closed
   by the client before sending a whole request, now logged at debug instead of error.
 - `--metrics-listen <ip:port>` (`METRICS_LISTEN` environment variable) starts a dedicated
@@ -34,13 +60,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   derivation cache are not counted, and the cost of an index is bounded by
   `--max-descriptor-keys`. The default is `--max-descriptor-paths` times the 1000 indexes
   scanned per path in a page, 2000 with the default paths, so that a full page fits.
-
 - `--write-stall-timeout-seconds` (`WRITE_STALL_TIMEOUT_SECONDS`, default 30) closes a
   connection of the public listener when a write to the client makes no progress for that
   long, freeing the response of a client that stopped reading. Progress resets it, so a slow
   but steady client is not cut off. Such closures are counted by
   `waterfalls_connection_errors_total{kind="write_stall"}`.
-
 - `--max-connections` (`MAX_CONNECTIONS`, default 200) bounds the connections served at the
   same time by the public listener. A connection holds its slot until it closes, so this
   bounds the memory held by responses being sent. A connection over the limit is answered
@@ -53,25 +77,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** the history of a script is paged `--max-txs-seen` (`MAX_TXS_SEEN`, default 25)
+  entries at a time, confirmed entries first and then mempool ones. It was returned whole.
+  Scripts with more entries are listed in the new `has_more` field of the waterfalls
+  responses, and the following pages are requested with `addresses=<addr>&page=N`, one address
+  at a time. `utxo_only` requests fail with HTTP 400 `UtxoOnlyHistoryTooLarge` for such
+  scripts, and `/address/:address/txs` returns only the first page. With the defaults the
+  largest descriptor response is about 10 MB of JSON (2 paths x 1000 scripts x 25 entries).
+  The worst-case memory of the responses being sent, `--max-connections` x
+  `--max-descriptor-paths` x 1000 x `--max-txs-seen` x ~200 bytes, is logged at startup:
+  about 2 GB with the defaults.
+- **Breaking:** invalid requests, such as a malformed descriptor, txid or outpoint, or a wrong
+  network, return HTTP 400 instead of 500.
+- **Breaking:** the body of `POST /tx` is limited to 1 MiB (HTTP 413) and must be received
+  within 30 seconds (HTTP 408).
+- The node is checked at startup: wrong credentials or a node on another network are reported
+  and stop the process, while a node that is unreachable or warming up is retried.
+- `--shared-db-cache-mb` defaults to 128 (was 64), and the cache is now a HyperClockCache.
+- `/tx/<txid>/raw` responses have `Cache-Control: public, max-age=31536000, immutable`.
 - Building needs Rust 1.88 (was 1.85), see `rust-toolchain.toml`.
 - **Breaking:** waterfalls responses are signed only when the request asks for it with
   `sign=true`. Without it, the `X-Content-Signature`, `X-Content-Digest` and
   `X-Server-Address` headers are omitted. Signing hashes the whole response, which is costly
   for large ones, and most clients, like LWK, do not check the signature.
-- **Breaking:** `--max-txs-seen` defaults to 25 (was 100), so that the largest descriptor
-  response is about 10 MB of JSON (2 paths x 1000 scripts x 25 entries). Clients follow
-  `has_more` more often, and `utxo_only` returns `UtxoOnlyHistoryTooLarge` for scripts with
-  more than 25 entries. The worst-case memory of the responses being sent,
-  `--max-connections` x `--max-descriptor-paths` x 1000 x `--max-txs-seen` x ~200 bytes, is
-  logged at startup: about 2 GB with the defaults.
-- **Breaking:** mempool entries count toward `--max-txs-seen`. The history of a script is
-  its confirmed entries followed by its mempool entries, paged `--max-txs-seen` at a time:
-  a script whose confirmed and mempool entries together exceed it is listed in `has_more`,
-  and its mempool entries come on the page where the confirmed history ends, also for
-  `addresses=<addr>&page=N` with `N > 0`, which had confirmed entries only. Before, every
-  mempool entry was added to page 0 on top of the cap. `utxo_only` returns
-  `UtxoOnlyHistoryTooLarge` for such a script, and `/address/:address/txs` returns the first
-  page, mempool included.
 - **Breaking:** new databases hash scripts with SipHash-2-4 and a random 128-bit key, instead
   of FxHash with a random 64-bit salt. The script hash cannot change without reindexing, so
   starting on a database created by a previous release fails: point `--db-dir` to an empty
@@ -80,7 +108,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instance while the current one keeps serving, then switch. A new database has format
   version 2, stored in a new `meta` column family: previous releases refuse to open it, so
   a deployment on a new database cannot be rolled back to them. A database of a previous
-  release opened with `--allow-legacy-script-hash` is left unchanged.
+  release opened with `--allow-legacy-script-hash` keeps its script hash and format version,
+  but gains a `reorg` column family: 0.10.0 and earlier refuse to open it afterwards. Back up
+  the database before upgrading if you may need to roll back.
 - **Breaking:** descriptors expanding to more than 2 paths (e.g. `<0;1;2>`) or with more than
   20 keys are rejected with HTTP 400 by default. Raise `--max-descriptor-paths` or
   `--max-descriptor-keys` to accept them.
@@ -100,8 +130,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   serving data no longer following the chain; with the block snapshot it would have answered
   every waterfalls request with a 503 after a 2 seconds wait.
 - Startup now fails with a clear error when `--node-url` (`NODE_URL`) does not start with `http://`.
-  Waterfalls talks plain HTTP to the node and has no TLS support: an `https://` URL used to
-  fail the backend preflight and be retried forever instead of being reported.
+  Waterfalls talks plain HTTP to the node and has no TLS support.
 - `/metrics` responses no longer carry a `Cache-Control` header: it reused the
   `--cache-control-seconds` value meant for blockchain data, which could let a caching proxy
   serve stale metrics to scrapers.
@@ -113,21 +142,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Deprecated
 
+- `--rpc-user-password` (`RPC_USER_PASSWORD`), which exposes the credentials in the process
+  arguments. Use `--rpc-user-password-file`.
 - Serving `/metrics` on the public listener. It still happens when `--metrics-listen` is
   not set, with a warning at startup, but a future release will stop doing it by default.
   Set `--metrics-listen` to keep scraping metrics.
 
 ### Fixed
 
-- `--max-active-subscriptions` and `--max-scripts-per-subscription` default to 5000 and 2000
-  as intended, they were 100 and 500.
+- Reorgs of more than one block, or happening after a restart, are rolled back completely. The
+  data needed was kept only in memory and only for the last block, so the database could keep
+  entries of blocks no longer in the chain. Now it is stored in the database for the recent
+  blocks, and a rollback is a single atomic write.
+- A process stopped during the initial sync no longer risks losing part of the indexed data:
+  the RocksDB write-ahead log is not disabled anymore.
+- Custom Elements networks with an asset issuance in the genesis block can be indexed.
 - `utxo_only` waterfalls responses no longer include outputs spent by a mempool transaction,
   confirmed or not. A client trusting them as unspent, like LWK 0.20, counted those
   outputs in its balance until the spending transaction confirmed.
-- `/v1/subscribe` refused because the descriptor would watch too many scripts returns HTTP 400
-  `Subscription(TooManyScripts)`, and refused because the maximum number of active subscriptions
-  is reached returns HTTP 503 `Subscription(TooManySubscriptions)` with `Retry-After: 10`, instead
-  of HTTP 500.
 - A malformed address (in `addresses` or `/address/<address>/txs`) and a malformed transaction
   in the `POST /tx` body now return HTTP 400 with `InvalidAddress` or `InvalidTx`, instead of
   HTTP 500. An address of another network returns 400 `WrongNetwork`, also on Bitcoin.
@@ -141,10 +173,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/block/<hash>/header` and `/fee-estimates`) no longer wait for each other, a slow broadcast
   or a lookup retrying while the node is busy used to block them all. Their concurrency is
   bounded by `--max-node-requests`.
-- Concurrent `/fee-estimates` requests finding the cached estimates expired make a single
-  request to the node, instead of one each.
-- `/fee-estimates` answers a `Cache-Control` `max-age` of the seconds left until the cached
-  estimates are refreshed, instead of always 30 seconds.
 - `/tx/<txid>/raw` and `/block/<hash>/header` give up after `--request-timeout-seconds` when the
   node keeps answering 503, with HTTP 503 `NodeUnavailable` and `Retry-After: 1`, instead of
   retrying forever and holding one of the `--max-node-requests` slots.
@@ -166,8 +194,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A transaction confirmed by a new block no longer disappears from responses for up to
   about a second, between leaving the node mempool and its block being indexed. Wallets
   syncing in that window dropped it, and their balance briefly jumped.
-- `/v1/subscribe` checks `--max-scripts-per-subscription` before doing the work for the
-  request, reducing the resources a refused request uses.
 - The mempool sync treats a non-200 answer of the node's REST mempool as an error, instead of
   parsing its body, which an error body that is valid JSON turned into an empty mempool.
 - `/tx/<txid>/raw` and `/block/<hash>/header` answer HTTP 404, as documented, for what the node
@@ -183,6 +209,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fetches data from a bitcoind/elementsd node through its REST and RPC interfaces, so node
   RPC credentials are always required. Configurations still passing the removed options,
   as flags or environment variables, fail to start.
-- The `esplora` Cargo feature and the `esplora` and `dockerImageEsplora` Nix outputs.
 
-[Unreleased]: https://github.com/Blockstream/waterfalls/compare/0.10.0...HEAD
+[Unreleased]: https://github.com/Blockstream/waterfalls/compare/0.11.0...HEAD
+[0.11.0]: https://github.com/Blockstream/waterfalls/compare/0.10.0...0.11.0
