@@ -1,2 +1,9 @@
 [advisories]
 severity_threshold = "high"
+ignore = [
+    # curve25519-dalek, wrong scalar multiplication in the AVX-512 backend. We use 4.1.4, which
+    # backports the fix, but the advisory lists only >= 5.1.0 as patched. Moving to 5 needs age
+    # 0.13, while lwk_wollet 0.20 depends on age 0.11.
+    # Remove once the advisory lists 4.1.4 or the dependency is gone.
+    "RUSTSEC-2026-0620",
+]
