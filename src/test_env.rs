@@ -455,6 +455,16 @@ impl TestEnv {
             .unwrap();
     }
 
+    /// The txids of a block according to the node, in the order of the block
+    pub fn block_txids(&self, block_hash: BlockHash) -> Vec<crate::be::Txid> {
+        let block = self
+            .node
+            .client
+            .call::<Value>("getblock", &[block_hash.to_string().into()])
+            .unwrap();
+        serde_json::from_value(block["tx"].clone()).unwrap()
+    }
+
     /// Create a raw transaction that spends specific UTXOs to a specific address
     pub fn create_transaction_spending(
         &self,
