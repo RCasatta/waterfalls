@@ -613,6 +613,8 @@ pub struct Empty {}
 #[derive(Deserialize, Debug, Clone)]
 pub struct HeaderJson {
     pub hash: BlockHash,
+    pub height: u32,
+    pub time: u32,
     pub nextblockhash: Option<BlockHash>,
 }
 
