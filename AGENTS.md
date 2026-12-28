@@ -99,7 +99,7 @@ Use absolute paths: `use waterfalls::be::Address` (in tests/benches), `use crate
 
 - **Application-level**: `anyhow::Result` for fallible operations in fetch, threads, startup.
 - **Server routes**: custom `Error` enum in `src/server/mod.rs` mapped to HTTP status codes.
-  - `CannotDecrypt` → 422, `CannotFindTx` → 404, `BodyTooLarge` → 413, `BodyReadTimeout` → 408, input errors → 400, transient errors (e.g. `NodeUnavailable`) → 503, others → 500.
+  - `CannotDecrypt` → 422, `CannotFindTx` and `CannotFindBlockHeader` → 404, `BodyTooLarge` → 413, `BodyReadTimeout` → 408, input errors → 400, transient errors (e.g. `NodeUnavailable`) → 503, others → 500.
 - **Fetch layer**: custom `Error` enum in `src/fetch.rs` (`TxNotFound`, `BlockNotFound`, etc.).
 - **Unrecoverable**: `error_panic!` macro (defined in `src/lib.rs`) — logs via `log::error!` then panics.
 - Log errors with `log::error!` before returning them.

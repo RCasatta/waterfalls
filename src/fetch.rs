@@ -342,6 +342,10 @@ impl Client {
             }
 
             let bytes = resp.bytes().await?;
+            if bytes.is_empty() {
+                // the node answers 200 with no headers for an unknown hash
+                return Err(Error::BlockHeaderNotFound(url, hash).into());
+            }
             return match family {
                 Family::Bitcoin => {
                     let header =

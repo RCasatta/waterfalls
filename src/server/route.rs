@@ -372,7 +372,15 @@ pub async fn route(
                     let header = client
                         .within(|node| node.block_header(block_hash, network.into()))
                         .await?
-                        .map_err(|_| Error::CannotFindBlockHeader)?;
+                        .map_err(|e| match e.downcast_ref() {
+                            Some(crate::fetch::Error::BlockHeaderNotFound(_, _)) => {
+                                Error::CannotFindBlockHeader
+                            }
+                            _ => {
+                                log::warn!("Cannot get block header, error: {e:?}");
+                                Error::NodeUnavailable
+                            }
+                        })?;
                     let result = header.serialize_hex();
                     any_resp(
                         result.into_bytes(),
@@ -712,7 +720,7 @@ fn error_resp(status: StatusCode, error: &Error) -> Resp {
 fn error_status(error: &Error) -> StatusCode {
     match error {
         Error::CannotDecrypt => StatusCode::UNPROCESSABLE_ENTITY,
-        Error::CannotFindTx => StatusCode::NOT_FOUND,
+        Error::CannotFindTx | Error::CannotFindBlockHeader => StatusCode::NOT_FOUND,
         Error::WrongNetwork
         | Error::CannotParseHeight
         | Error::InvalidTxid
@@ -3280,24 +3288,36 @@ mod tests {
         }
     }
 
-    /// Only a tx the node does not know is a 404: a client can take it as not existing, and must
+    /// Only what the node does not know is a 404: a client can take it as not existing, and must
     /// not when the node is failing.
     #[tokio::test]
-    async fn unknown_tx_is_not_a_node_failure() {
+    async fn not_found_is_not_a_node_failure() {
+        // the empty body is what the node answers, with a 200, for an unknown header
         let node = spawn_fake_node(String::new(), false).await;
         let (server_addr, _) = spawn_route_server(&node, 1, Duration::from_secs(5)).await;
-        let url = format!("http://{server_addr}/tx/{}/raw", "00".repeat(32));
+        let hash = "00".repeat(32);
+        let get = |path: String| async move {
+            let response = reqwest::get(format!("http://{server_addr}{path}"));
+            let response = response.await.unwrap();
+            let retry_after = response.headers().contains_key("retry-after");
+            let status = response.status().as_u16();
+            (status, retry_after, response.text().await.unwrap())
+        };
+        let tx = format!("/tx/{hash}/raw");
+        let header = format!("/block/{hash}/header");
+        let tx_not_found = (404, false, "CannotFindTx".to_string());
+        let header_not_found = (404, false, "CannotFindBlockHeader".to_string());
+        let unavailable = (503, true, "NodeUnavailable".to_string());
+
+        assert_eq!(get(header.clone()).await, header_not_found);
 
         node.set_status(404);
-        let response = reqwest::get(&url).await.unwrap();
-        assert_eq!(response.status(), 404);
-        assert_eq!(response.text().await.unwrap(), "CannotFindTx");
+        assert_eq!(get(tx.clone()).await, tx_not_found);
+        assert_eq!(get(header.clone()).await, header_not_found);
 
         node.set_status(500);
-        let response = reqwest::get(&url).await.unwrap();
-        assert_eq!(response.status(), 503);
-        assert_eq!(response.headers()["retry-after"], "1");
-        assert_eq!(response.text().await.unwrap(), "NodeUnavailable");
+        assert_eq!(get(tx).await, unavailable);
+        assert_eq!(get(header).await, unavailable);
     }
 
     /// The deadline includes the wait for a permit: with every permit held, a request gives up

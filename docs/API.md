@@ -498,8 +498,8 @@ Common error conditions:
 - `InvalidTxid`: Malformed transaction ID
 - `InvalidBlockHash`: Malformed block hash
 - `CannotFindTx` (404): The node does not know the transaction
-- `CannotFindBlockHeader`: Block header not found
-- `NodeUnavailable` (503): `/tx/{txid}/raw` or `/block/{hash}/header` got no answer from the node in time, for example while it answers 503 busy or starting, or `/tx/{txid}/raw` found the node failing; retry later, with `Retry-After: 1`
+- `CannotFindBlockHeader` (404): The node does not know the block
+- `NodeUnavailable` (503): `/tx/{txid}/raw` or `/block/{hash}/header` got no answer from the node in time, for example while it answers 503 busy or starting, or found it failing; retry later, with `Retry-After: 1`
 
 ## Client Usage Examples
 

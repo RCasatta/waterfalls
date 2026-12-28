@@ -718,6 +718,9 @@ async fn do_test(test_env: waterfalls::test_env::TestEnv) {
     let path = format!("/tx/{unknown}/raw");
     let response = test_env.client().get_path(&path).await.unwrap();
     assert_eq!(response, (404, "CannotFindTx".to_string()));
+    let path = format!("/block/{unknown}/header");
+    let response = test_env.client().get_path(&path).await.unwrap();
+    assert_eq!(response, (404, "CannotFindBlockHeader".to_string()));
 
     use bitcoin::sign_message::MessageSignature;
     use elements::{bitcoin::secp256k1, AddressParams};
