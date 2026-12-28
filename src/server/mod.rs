@@ -33,6 +33,7 @@ mod connection;
 mod derivation_cache;
 pub mod encryption;
 mod mempool;
+pub mod merkle_proof;
 pub mod preload;
 pub mod route;
 pub mod sign;

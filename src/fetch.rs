@@ -7,7 +7,7 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use elements::{encode::Decodable, BlockHash};
 use hyper::StatusCode;
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::json;
 use tokio::time::sleep;
 
@@ -431,6 +431,46 @@ impl Client {
         }
     }
 
+    /// GET /rest/tx/<TX-HASH>.json
+    ///
+    /// Returns the hash of the block including the transaction, `None` if it's in the mempool.
+    /// The block may be stale: the node keeps returning its coinbase after a reorg.
+    pub async fn tx_block_hash(&self, txid: crate::be::Txid) -> Result<Option<BlockHash>> {
+        let url = format!("{}/rest/tx/{txid}.json", self.base_url);
+        let not_found = Error::TxNotFound(url.clone(), txid);
+        let tx: TxBlockHashJson = self.get_json(url, not_found).await?;
+        Ok(tx.blockhash)
+    }
+
+    /// GET /rest/block/notxdetails/<BLOCK-HASH>.json
+    pub async fn block_txids(&self, hash: BlockHash) -> Result<BlockTxids> {
+        let url = format!("{}/rest/block/notxdetails/{hash}.json", self.base_url);
+        let not_found = Error::BlockNotFound(url.clone(), hash);
+        self.get_json(url, not_found).await
+    }
+
+    /// Fails with `not_found` if the node answers 404, and retries for as long as it answers 503
+    async fn get_json<T: DeserializeOwned>(&self, url: String, not_found: Error) -> Result<T> {
+        loop {
+            let resp = self.client.get(&url).send().await?;
+
+            let status = resp.status();
+            if status == 404 {
+                return Err(not_found.into());
+            } else if status == 503 {
+                log::warn!("{url} returned 503 service unavailable, retrying in one second");
+                sleep(Duration::from_secs(1)).await;
+                continue;
+            } else if status != 200 {
+                return Err(Error::UnexpectedStatus(url, status).into());
+            }
+
+            let bytes = resp.bytes().await?;
+            return serde_json::from_slice(&bytes)
+                .with_context(|| format!("failing converting the response of {url}"));
+        }
+    }
+
     /// POST /tx
     ///
     /// It must go through RPC interface because the node doesn't support broadcasting via REST
@@ -658,6 +698,18 @@ fn retryable_status(status: StatusCode) -> bool {
     status.is_server_error()
         || status == StatusCode::REQUEST_TIMEOUT
         || status == StatusCode::TOO_MANY_REQUESTS
+}
+
+#[derive(Deserialize)]
+struct TxBlockHashJson {
+    blockhash: Option<BlockHash>,
+}
+
+/// The height of a block and its txids, in the order of the block
+#[derive(Deserialize, Debug)]
+pub struct BlockTxids {
+    pub height: u32,
+    pub tx: Vec<crate::be::Txid>,
 }
 
 #[cfg(test)]
