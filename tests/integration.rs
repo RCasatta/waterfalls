@@ -1385,6 +1385,111 @@ async fn do_test_last_used_index(test_env: waterfalls::test_env::TestEnv) {
     test_env.shutdown().await;
 }
 
+#[cfg(feature = "test_env")]
+#[tokio::test]
+async fn merkle_proof_bitcoin() {
+    let _ = env_logger::try_init();
+    do_test_merkle_proof(launch_memory(Family::Bitcoin).await).await;
+}
+
+#[cfg(feature = "test_env")]
+#[tokio::test]
+async fn merkle_proof_elements() {
+    let _ = env_logger::try_init();
+    do_test_merkle_proof(launch_memory(Family::Elements).await).await;
+}
+
+#[cfg(feature = "test_env")]
+async fn do_test_merkle_proof(test_env: waterfalls::test_env::TestEnv) {
+    let client = test_env.client();
+    let not_confirmed = (404, "TxNotConfirmed".to_string());
+    let path = |txid: &be::Txid| format!("/tx/{txid}/merkle-proof");
+
+    let response = client.get_path("/tx/abc/merkle-proof").await.unwrap();
+    assert_eq!(response, (400, "InvalidTxid".to_string()));
+    let response = client.get_path(&path(&be::Txid::all_zeros())).await;
+    assert_eq!(response.unwrap(), (404, "CannotFindTx".to_string()));
+
+    let address = test_env.get_new_address(None);
+    let sent: Vec<_> = (0..4)
+        .map(|_| test_env.send_to(&address, 100_000))
+        .collect();
+    for txid in &sent {
+        assert_eq!(client.get_path(&path(txid)).await.unwrap(), not_confirmed);
+    }
+
+    let stale = test_env.node_generate(1).await[0];
+    let stale_txids = assert_merkle_proofs(&test_env, stale).await;
+    assert_eq!(stale_txids.len(), 5);
+    assert!(sent.iter().all(|txid| stale_txids.contains(txid)));
+
+    // The transactions go back to the mempool and are mined again, the coinbase is not. The
+    // node still returns it, with the hash of the stale block.
+    test_env.invalidate_block(stale);
+    let new = test_env.node_generate(2).await[0];
+    let new_txids = assert_merkle_proofs(&test_env, new).await;
+    assert!(sent.iter().all(|txid| new_txids.contains(txid)));
+    let stale_coinbase = path(&stale_txids[0]);
+    assert_eq!(
+        client.get_path(&stale_coinbase).await.unwrap(),
+        not_confirmed
+    );
+
+    // the in-memory store can roll back every block, so not even a deep one is immutable
+    let (_, deep) = client.get_path("/block-height/1").await.unwrap();
+    let coinbase = test_env.block_txids(deep.parse().unwrap())[0];
+    let url = format!("{}{}", test_env.base_url(), path(&coinbase));
+    let response = reqwest::get(url).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let cache = response.headers().get(reqwest::header::CACHE_CONTROL);
+    assert_eq!(cache, None);
+
+    test_env.shutdown().await;
+}
+
+/// Checks the proof of every transaction of the block against the merkle root of its header.
+/// Returns the txids of the block.
+#[cfg(feature = "test_env")]
+async fn assert_merkle_proofs(
+    test_env: &waterfalls::test_env::TestEnv,
+    block_hash: elements::BlockHash,
+) -> Vec<be::Txid> {
+    use bitcoin::hashes::{sha256d, Hash};
+    use waterfalls::server::merkle_proof::MerkleProof;
+
+    let client = test_env.client();
+    let root = match client.header(block_hash).await.unwrap() {
+        be::BlockHeader::Bitcoin(header) => header.merkle_root.to_byte_array(),
+        be::BlockHeader::Elements(header) => header.merkle_root.to_byte_array(),
+    };
+    let txids = test_env.block_txids(block_hash);
+    for (pos, txid) in txids.iter().enumerate() {
+        let path = format!("/tx/{txid}/merkle-proof");
+        let (status, body) = client.get_path(&path).await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        let proof: MerkleProof = serde_json::from_str(&body).unwrap();
+        assert_eq!(proof.pos, pos);
+        let path = format!("/block-height/{}", proof.block_height);
+        let (_, hash_at_height) = client.get_path(&path).await.unwrap();
+        assert_eq!(hash_at_height, block_hash.to_string());
+
+        let mut index = pos;
+        let mut hash = txid.bitcoin().to_byte_array();
+        for sibling in &proof.merkle {
+            let sibling = sibling.bitcoin().to_byte_array();
+            let preimage = if index % 2 == 0 {
+                [hash, sibling].concat()
+            } else {
+                [sibling, hash].concat()
+            };
+            hash = sha256d::Hash::hash(&preimage).to_byte_array();
+            index /= 2;
+        }
+        assert_eq!(hash, root);
+    }
+    txids
+}
+
 #[cfg(feature = "examine_logs")]
 #[tokio::test]
 async fn test_no_rest() {
