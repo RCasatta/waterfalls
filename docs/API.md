@@ -348,6 +348,39 @@ Returns the raw transaction data.
 
 **Response:** Binary transaction data (application/octet-stream)
 
+### Get Transaction Merkle Proof
+```
+GET /tx/{txid}/merkle-proof
+```
+Returns the proof of inclusion of a confirmed transaction in its block, in the format of the
+Esplora API.
+
+**Parameters:**
+- `txid` (string): Transaction ID
+
+**Response (JSON):**
+```json
+{
+  "block_height": 102,
+  "merkle": ["<hash>", "<hash>"],
+  "pos": 4
+}
+```
+
+- `block_height`: height of the block including the transaction
+- `merkle`: sibling hashes from the leaf to the root, in the byte order used to display txids.
+  Empty if the block has only one transaction
+- `pos`: 0-based position of the transaction in the block
+
+To verify it, compare the resulting root with the one of the header of the block at
+`block_height`. A reorg changes the proof, so it's cacheable for `--cache-control-seconds`, and
+immutable when the block is at least `--reorg-data-keep-heights` (default 6) blocks below the tip:
+the server can't handle a reorg that deep. It's never immutable if the option is 0, or without
+`--db-dir`, since the in-memory store handles a reorg of any depth.
+
+Returns 404 with `CannotFindTx` if the node doesn't know the transaction, or `TxNotConfirmed` if
+it isn't in a block indexed by the server.
+
 ### Get Address Transactions
 ```
 GET /address/{address}/txs
@@ -498,8 +531,9 @@ Common error conditions:
 - `InvalidTxid`: Malformed transaction ID
 - `InvalidBlockHash`: Malformed block hash
 - `CannotFindTx` (404): The node does not know the transaction
+- `TxNotConfirmed` (404): The transaction has no merkle proof, because it's in the mempool or in a block which isn't in the indexed chain
 - `CannotFindBlockHeader` (404): The node does not know the block
-- `NodeUnavailable` (503): `/tx/{txid}/raw` or `/block/{hash}/header` got no answer from the node in time, for example while it answers 503 busy or starting, or found it failing; retry later, with `Retry-After: 1`
+- `NodeUnavailable` (503): a `/tx/{txid}/...` endpoint or `/block/{hash}/header` got no answer from the node in time, for example while it answers 503 busy or starting, or found it failing; retry later, with `Retry-After: 1`
 
 ## Client Usage Examples
 

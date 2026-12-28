@@ -1,7 +1,10 @@
 use crate::{
     be,
     fetch::Client,
-    server::{derivation_cache::DerivationCache, sign::sign_response, Error, State},
+    server::{
+        derivation_cache::DerivationCache, merkle_proof::MerkleProof, sign::sign_response, Error,
+        State,
+    },
     store::Store,
     AddressesRequest, DescriptorRequest, Family, LastUsedIndexResponse, TxSeen, WaterfallRequest,
     WaterfallResponse, V,
@@ -365,7 +368,14 @@ pub async fn route(
                         }
                     };
                     let result = tx.serialize();
+                    // Transaction URLs are treated as content-addressed by txid. The txid does not
+                    // commit to witness data, but we intentionally disregard that distinction for
+                    // caching purposes.
                     immutable_resp(result, "application/octet-stream")
+                }
+                (Some(""), Some("tx"), Some(v), Some("merkle-proof"), None) => {
+                    let txid = crate::be::Txid::from_str(v).map_err(|_| Error::InvalidTxid)?;
+                    handle_merkle_proof(state, client, txid).await
                 }
                 (Some(""), Some("block"), Some(v), Some("header"), None) => {
                     let block_hash = BlockHash::from_str(v).map_err(|_| Error::InvalidBlockHash)?;
@@ -610,8 +620,6 @@ fn str_resp(s: String, status: StatusCode) -> Result<Resp, Error> {
 }
 
 fn immutable_resp(bytes: Vec<u8>, content: &str) -> Result<Resp, Error> {
-    // Transaction URLs are treated as content-addressed by txid. The txid does not commit to
-    // witness data, but we intentionally disregard that distinction for caching purposes.
     let mut response = any_resp(bytes, StatusCode::OK, Some(content), None, None)?;
     response.headers_mut().insert(
         CACHE_CONTROL,
@@ -700,6 +708,9 @@ fn parse_broadcast_body(body: &[u8], network: Network) -> Result<be::Transaction
 fn error_resp(status: StatusCode, error: &Error) -> Resp {
     let mut response = Response::new(full_body(error.to_string().into_bytes()));
     *response.status_mut() = status;
+    // caches may store a 404 without it, hiding a transaction once it's broadcast or confirmed
+    let no_store = header::HeaderValue::from_static("no-store");
+    response.headers_mut().insert(CACHE_CONTROL, no_store);
     let retry_after = match error {
         Error::BlockchainChanged | Error::NodeUnavailable | Error::TooManyConnections => {
             Some(BLOCKCHAIN_CHANGED_RETRY_AFTER_SECONDS)
@@ -720,7 +731,9 @@ fn error_resp(status: StatusCode, error: &Error) -> Resp {
 fn error_status(error: &Error) -> StatusCode {
     match error {
         Error::CannotDecrypt => StatusCode::UNPROCESSABLE_ENTITY,
-        Error::CannotFindTx | Error::CannotFindBlockHeader => StatusCode::NOT_FOUND,
+        Error::CannotFindTx | Error::TxNotConfirmed | Error::CannotFindBlockHeader => {
+            StatusCode::NOT_FOUND
+        }
         Error::WrongNetwork
         | Error::CannotParseHeight
         | Error::InvalidTxid
@@ -751,6 +764,72 @@ fn error_status(error: &Error) -> StatusCode {
         }
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
+}
+
+/// The error for a failure of the node looking for the block of a transaction.
+fn tx_block_error(txid: crate::be::Txid, e: anyhow::Error) -> Error {
+    match e.downcast_ref() {
+        Some(crate::fetch::Error::TxNotFound(_, _)) => Error::CannotFindTx,
+        _ => {
+            log::warn!("Cannot get the block of tx {txid}, error: {e:?}");
+            Error::NodeUnavailable
+        }
+    }
+}
+
+/// Response with data that only a reorg of its block can change: immutable if the block is too deep
+/// for that, see [`State::is_final`].
+fn confirmed_json_resp(state: &State, json: String, is_final: bool) -> Result<Resp, Error> {
+    let (body, content) = (json.into_bytes(), "application/json");
+    if is_final {
+        return immutable_resp(body, content);
+    }
+    let cache = Some(state.cache_control_seconds);
+    any_resp(body, StatusCode::OK, Some(content), cache, None)
+}
+
+async fn handle_merkle_proof(
+    state: &Arc<State>,
+    client: &NodeClient,
+    txid: crate::be::Txid,
+) -> Result<Resp, Error> {
+    // a single `within`, to have one permit and one deadline for both the requests
+    let block = client
+        .within(|node| async move {
+            let Some(block_hash) = node.tx_block_hash(txid).await? else {
+                return Ok(None);
+            };
+            let cached = state.block_txids_cache.lock().await.get(&block_hash);
+            let block = match cached {
+                Some(block) => block,
+                None => {
+                    let block = Arc::new(node.block_txids(block_hash).await?);
+                    // caching it would keep failing the retries once the node recovers
+                    anyhow::ensure!(block.tx.contains(&txid), "not in its block {block_hash}");
+                    let mut cache = state.block_txids_cache.lock().await;
+                    cache.add(block_hash, block.clone());
+                    block
+                }
+            };
+            Ok::<_, anyhow::Error>(Some((block_hash, block)))
+        })
+        .await?
+        .map_err(|e| tx_block_error(txid, e))?;
+    let (block_hash, block) = block.ok_or(Error::TxNotConfirmed)?;
+
+    // The node may be ahead of the index, or return the stale block of a coinbase reorged out.
+    // Cached blocks may have become stale too.
+    let is_final = state
+        .is_final(block.height, block_hash)
+        .await
+        .ok_or(Error::TxNotConfirmed)?;
+
+    let proof = MerkleProof::new(&block, &txid).ok_or_else(|| {
+        log::error!("tx {txid} is not in its block {block_hash}");
+        Error::NodeUnavailable
+    })?;
+    let json = serde_json::to_string(&proof).map_err(|e| Error::String(e.to_string()))?;
+    confirmed_json_resp(state, json, is_final)
 }
 
 async fn handle_single_address(state: &Arc<State>, address: &be::Address) -> Result<Resp, Error> {
@@ -3067,6 +3146,81 @@ mod tests {
         assert_eq!(node.started(), 1);
     }
 
+    /// The txids of a block are requested once for all its transactions, and a cached block is
+    /// still checked against the indexed chain.
+    #[tokio::test]
+    async fn merkle_proofs_reuse_block_txids() {
+        use crate::server::merkle_proof::BlockTxidsCache;
+
+        let hash = |n: u8| BlockHash::from_str(&format!("{n:064x}")).unwrap();
+        let (tx_a, tx_b) = (format!("{:064x}", 0xa), format!("{:064x}", 0xb));
+        // the same body answers both the request of the tx and the one of the block
+        let body = format!(
+            r#"{{"blockhash":"{}","height":1,"tx":["{tx_a}","{tx_b}"]}}"#,
+            hash(1)
+        );
+        // permits for all the requests, to have the answers without delay
+        let node = spawn_fake_node(body, true).await;
+        node.hold.as_ref().unwrap().add_permits(100);
+        let (server_addr, state) = spawn_route_server(&node, 8, Duration::from_millis(300)).await;
+        let get = |txid: &str| reqwest::get(format!("http://{server_addr}/tx/{txid}/merkle-proof"));
+        let block = |height, n| crate::store::BlockMeta::new(height, hash(n), 0);
+        state.set_hash_ts(&block(0, 0)).await;
+
+        // the block isn't indexed yet
+        let response = get(&tx_a).await.unwrap();
+        assert_eq!(response.status(), 404);
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        assert_eq!(response.text().await.unwrap(), "TxNotConfirmed");
+        assert_eq!(node.started(), 2);
+
+        state.set_hash_ts(&block(1, 1)).await;
+        for (pos, txid, sibling) in [(0, &tx_a, &tx_b), (1, &tx_b, &tx_a)] {
+            let response = get(txid).await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()[CACHE_CONTROL], "public, max-age=5");
+            assert_eq!(
+                response.text().await.unwrap(),
+                format!(r#"{{"block_height":1,"merkle":["{sibling}"],"pos":{pos}}}"#)
+            );
+        }
+        // one more request for each tx, none for the block
+        assert_eq!(node.started(), 4);
+
+        // immutable only when the block is too deep to be reorged out
+        for (tip, cache) in [(6, "public, max-age=5"), (7, IMMUTABLE_CACHE_CONTROL)] {
+            for height in 2..=tip {
+                state.set_hash_ts(&block(height, height as u8)).await;
+            }
+            let response = get(&tx_a).await.unwrap();
+            assert_eq!(response.headers()[CACHE_CONTROL], cache);
+        }
+
+        // a block without the requested tx is an inconsistent answer of the node, it's not cached
+        *state.block_txids_cache.lock().await = BlockTxidsCache::new(2);
+        for started in [8, 10] {
+            assert_eq!(get(&"c".repeat(64)).await.unwrap().status(), 503);
+            assert_eq!(node.started(), started);
+        }
+
+        // the block is reorged out
+        assert_eq!(get(&tx_a).await.unwrap().status(), 200);
+        state.set_hash_ts(&block(1, 2)).await;
+        assert_eq!(get(&tx_a).await.unwrap().status(), 404);
+
+        for status in [500, 503] {
+            node.set_status(status);
+            let response = get(&tx_a).await.unwrap();
+            assert_eq!(response.status(), 503);
+            assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        }
+        node.set_status(404);
+        let response = get(&tx_a).await.unwrap();
+        assert_eq!(response.status(), 404);
+        assert_eq!(response.text().await.unwrap(), "CannotFindTx");
+        assert_eq!(get("abc").await.unwrap().status(), 400);
+    }
+
     #[tokio::test]
     async fn refused_subscriptions_have_their_status() {
         let desc = be::Descriptor::from_str(TESTNET_DESC, Network::LiquidTestnet).unwrap();
@@ -3414,6 +3568,7 @@ mod tests {
                 cache_control_seconds: 5,
                 server_timing: false,
                 derivation_cache_capacity: 1000,
+                block_txids_cache_capacity: 100,
                 reorg_data_keep_heights: 6,
                 subscription_limits: crate::server::SubscriptionLimits {
                     max_active_subscriptions,
