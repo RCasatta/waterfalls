@@ -171,6 +171,15 @@ example `-e ADD_CORS=true -e MAX_ADDRESSES=200`.
 
 ### Publish the Docker
 
+The CI publishes the nix image for amd64 and arm64 to `ghcr.io/rcasatta/waterfalls`
+on every git tag, with the name of the tag and as `latest`.
+
+```bash
+docker pull ghcr.io/rcasatta/waterfalls:latest
+```
+
+To publish it manually elsewhere:
+
 ```bash
 docker tag waterfalls:latest xenoky/waterfalls:latest
 docker push xenoky/waterfalls:latest

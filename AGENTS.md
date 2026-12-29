@@ -203,6 +203,13 @@ Required GitHub repository secret:
 
 - `DOCKERHUB_TOKEN`
 
+### ghcr.io publish (`.github/workflows/ghcr-publish.yml`)
+
+Same triggers, but runs only in `RCasatta/waterfalls`. Builds the nix image (`.#dockerImage`) on
+the same two native runners. Only on tags it publishes `ghcr.io/rcasatta/waterfalls:<git-tag>`,
+plus the `-amd64` and `-arm64` ones, and moves `latest` to it. It uses the built-in `GITHUB_TOKEN`,
+no secret is required.
+
 ## Cursor Rules
 
 From `.cursor/rules/my-custom-rule.mdc` (always applied):

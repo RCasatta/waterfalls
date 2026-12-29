@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Multi-arch (amd64 and arm64) Docker images built with nix, published on tags
+  as `ghcr.io/rcasatta/waterfalls`.
+
 ### Changed
 
 - **Breaking:** the nix Docker image has the `waterfalls` binary as entrypoint, like the Dockerfile
