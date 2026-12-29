@@ -65,24 +65,38 @@
             cargoTestExtraArgs = "-- --test-threads=1";
           });
 
+          # For the docker image: without ROCKSDB_LIB_DIR librocksdb-sys compiles its bundled rocksdb
+          # and links it statically, so the image doesn't carry the whole rocksdb package.
+          dockerArgs = removeAttrs commonArgs [ "ROCKSDB_INCLUDE_DIR" "ROCKSDB_LIB_DIR" ];
+          dockerBin = craneLib.buildPackage (dockerArgs // {
+            cargoArtifacts = craneLib.buildDepsOnly (dockerArgs // {
+              cargoCheckCommand = "true"; # it would compile rocksdb once more
+            });
+            cargoTestExtraArgs = "-- --test-threads=1";
+            disallowedRequisites = [ pkgs.rocksdb ];
+          });
+
           # Docker image configuration
           mkDockerImage = package: pkgs.dockerTools.buildImage {
             name = "waterfalls";
             tag = "latest";
 
-            # Copy runtime dependencies
+            # Libraries are found through the rpath of the binary, in /nix/store
             copyToRoot = pkgs.buildEnv {
               name = "image-root";
               paths = [
                 package
-                pkgs.rocksdb
                 pkgs.bash # just to inspect the docker
               ];
-              pathsToLink = [ "/bin" "/lib" ];
+              pathsToLink = [ "/bin" ];
             };
 
             config = {
-              Cmd = [ "${package}/bin/waterfalls" ];
+              Entrypoint = [ "${package}/bin/waterfalls" ];
+              Labels = {
+                # Links the ghcr.io package to the repository
+                "org.opencontainers.image.source" = "https://github.com/RCasatta/waterfalls";
+              };
               ExposedPorts = {
                 # Expose all possible ports for different networks
                 "3100/tcp" = {}; # Liquid
@@ -96,7 +110,7 @@
               };
             };
           };
-          dockerImage = mkDockerImage bin;
+          dockerImage = mkDockerImage dockerBin;
         in
         with pkgs;
         {

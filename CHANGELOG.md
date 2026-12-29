@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** the nix Docker image has the `waterfalls` binary as entrypoint, like the Dockerfile
+  one, so options can be passed directly: `docker run <image> --network liquid`. Commands that
+  include the binary path must drop it, and a shell needs `--entrypoint bash`.
+- The nix Docker image is smaller: rocksdb is statically linked, instead of including the whole
+  rocksdb package. The version is the same and existing databases can be opened.
+
 ## [0.12.0] - 2026-12-29
 
 ### Added
