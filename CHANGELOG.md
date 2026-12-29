@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-29
+
 ### Added
 
 - `GET /tx/{txid}/status` returns whether a transaction is confirmed and its block, in the format of
@@ -229,5 +231,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   RPC credentials are always required. Configurations still passing the removed options,
   as flags or environment variables, fail to start.
 
-[Unreleased]: https://github.com/Blockstream/waterfalls/compare/0.11.0...HEAD
+[Unreleased]: https://github.com/Blockstream/waterfalls/compare/0.12.0...HEAD
+[0.12.0]: https://github.com/Blockstream/waterfalls/compare/0.11.0...0.12.0
 [0.11.0]: https://github.com/Blockstream/waterfalls/compare/0.10.0...0.11.0
