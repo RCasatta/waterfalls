@@ -1726,13 +1726,7 @@ async fn test_bitcoin_reorg() {
     // Check address histories after the reorg to verify proper history correction
     // With the history correction functionality (from the latest commit),
     // transaction A should be removed from recipient A's history since it was reorged out
-    let recipient_a_history_after_reorg =
-        test_env.client().address_txs(&recipient_a).await.unwrap();
-    println!("recipient_a history after reorg: {recipient_a_history_after_reorg:?}");
-    assert!(
-        !recipient_a_history_after_reorg.contains(&txid_a.to_string()),
-        "Transaction A should NOT be in recipient A's history after reorg - it should be removed by history correction"
-    );
+    wait_tx_not_in_history(&test_env, &recipient_a, &txid_a).await;
 
     // Transaction B should now be in recipient B's history
     let recipient_b_history_after_reorg =
@@ -1764,6 +1758,29 @@ async fn test_bitcoin_reorg() {
     println!("✓ History correction functionality is working properly during reorgs");
 
     test_env.shutdown().await;
+}
+
+/// Wait until `txid`, reorged out and double-spent, is no longer in the history of `address`.
+///
+/// It can't be checked right after the new tip is indexed: the transaction goes back to the node
+/// mempool when its block is invalidated, and if the mempool thread sees it before the double-spend
+/// replaces it, it is dropped only in a mempool cycle following the indexing of the new tip.
+/// A transaction not rolled back from the db would never disappear.
+#[cfg(all(feature = "test_env", feature = "db"))]
+async fn wait_tx_not_in_history(
+    test_env: &waterfalls::test_env::TestEnv,
+    address: &be::Address,
+    txid: &be::Txid,
+) {
+    let mut history = String::new();
+    for _ in 0..50 {
+        history = test_env.client().address_txs(address).await.unwrap();
+        if !history.contains(&txid.to_string()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    panic!("{txid} is still in the history of {address} after the reorg: {history}");
 }
 
 /// Blocks indexed while catching up after a restart must get reorg data like any other
@@ -1831,11 +1848,7 @@ async fn test_bitcoin_reorg_after_restart() {
     // The server rolled back the catch-up blocks and followed the new chain
     assert_eq!(test_env.client().tip_hash().await.unwrap(), final_tip_hash);
     let _ = test_env.client().header(block_a_hash).await.unwrap_err();
-    let recipient_a_history = test_env.client().address_txs(&recipient_a).await.unwrap();
-    assert!(
-        !recipient_a_history.contains(&txid_a.to_string()),
-        "Transaction A should NOT be in recipient A's history after the reorg"
-    );
+    wait_tx_not_in_history(&test_env, &recipient_a, &txid_a).await;
     let recipient_b_history = test_env.client().address_txs(&recipient_b).await.unwrap();
     assert!(
         recipient_b_history.contains(&txid_b.to_string()),
