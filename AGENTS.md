@@ -18,9 +18,9 @@ cargo build --quiet                      # Debug build with suppressed outputs, 
 cargo build --release                    # Release build
 cargo check --quiet                      # Fast type-check
 cargo check --no-default-features        # Check without default features
-cargo check --no-default-features --features test_env
+cargo check --tests --no-default-features --features test_env
 cargo check --benches
-cargo check --tests
+cargo check --tests --features test_env
 ```
 
 ## Test Commands
@@ -28,17 +28,21 @@ cargo check --tests
 There are unit tests and integration tests. The former are launched with `--lib` the latter takes longer and cannot be launched in the sandbox (they must spawn nodes bindings on port which is not permitted in the sandbox), thus they require escalation. Run integration tests only if you are requested or really need to prove a change.
 
 ```bash
-cargo test --lib --quiet                 # Run all tests (uses default features: test_env, db)
+cargo test --lib --quiet                 # Run the unit tests
 cargo test test_name                     # Run a single test by name
 cargo test -- --nocapture                # Show stdout/stderr
-cargo test -- --ignored                  # Run ignored tests (require internet)
-cargo test --test integration            # Run only integration tests
+cargo test --features test_env           # Run all tests, unit and integration
+cargo test --features test_env --test integration  # Run only integration tests
+cargo test --features test_env -- --ignored        # Run ignored tests (require internet)
 cargo bench --features bench_test        # Run benchmarks (criterion)
 ```
 
+Without `--features test_env` the integration tests are skipped silently, not reported as failed
+or ignored.
+
 ### Feature Flags
 
-- `test_env` (default) — enables `bitcoind` dep for tests requiring local nodes
+- `test_env` — enables `bitcoind` dep for tests requiring local nodes, required by the integration tests
 - `db` (default) — enables RocksDB storage backend
 - `synced_node` — tests requiring a locally running synced node
 - `bench_test` — long-running benchmark tests
@@ -79,6 +83,7 @@ When adding a target, assert the bounds the server relies on, not only absence o
 cargo fmt                                # Format code (default rustfmt settings)
 cargo clippy                             # Lint
 cargo clippy --all-targets -- -D warnings # Lint, fail on warnings (CI enforced)
+cargo clippy --all-targets --features test_env -- -D warnings # Lint also the integration tests (not in CI)
 ```
 
 No `rustfmt.toml` or `clippy.toml` — default settings are used.
@@ -170,7 +175,8 @@ fuzz/                   # cargo-fuzz targets on request parsing (separate crate,
 
 Runs on push/PR to `master`:
 
-- **tests**: downloads bitcoind 28.0 & elementsd 23.2.4, runs `cargo test` and `cargo test -- --ignored`
+- **tests**: downloads bitcoind 28.0 & elementsd 23.2.4, runs `cargo test --features test_env`,
+  also with `-- --ignored`, and the `reorg_crash_test` one
 - **checks**: `cargo check` with various feature combinations, and `cargo clippy --all-targets -- -D warnings`.
   `be/` and `server/` deny `clippy::unwrap_used` and `clippy::indexing_slicing` outside tests
 - **nix**: `nix build .` with cachix
