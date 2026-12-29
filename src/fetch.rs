@@ -101,10 +101,36 @@ impl Client {
 
     pub async fn authenticated_rpc_preflight(&self) -> Result<()> {
         log::info!("checking rpc authentication against {}", self.base_url);
+        self.preflight_call("getnetworkinfo", "RPC authentication preflight")
+            .await?;
+        Ok(())
+    }
+
+    /// Fails if the node has no txindex: without it the node finds only the transactions in the
+    /// mempool, so clients couldn't download the transactions of their history.
+    ///
+    /// An index still being built is accepted, since it's going to be complete.
+    async fn validate_txindex(&self) -> Result<()> {
+        let indexes = self.preflight_call("getindexinfo", "txindex check").await?;
+        let Some(txindex) = indexes.get("txindex") else {
+            anyhow::bail!("the node has no transaction index, restart it with txindex=1");
+        };
+        if txindex["synced"].as_bool() != Some(true) {
+            log::warn!(
+                "the txindex of the node is not synced yet, confirmed transactions may be \
+                 reported as not found until it is: {txindex}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Calls the RPC `method` without params and returns its result, `check` names the call in the
+    /// errors. A node not ready to answer is reported as [`Error::BackendUnavailable`].
+    async fn preflight_call(&self, method: &str, check: &str) -> Result<serde_json::Value> {
         let data = json!({
             "jsonrpc": "1.0",
             "id": "waterfalls-rpc-preflight",
-            "method": "getnetworkinfo",
+            "method": method,
             "params": [],
         });
         let data = serde_json::to_string(&data)?;
@@ -114,38 +140,33 @@ impl Client {
             .body(data)
             .send()
             .await
-            .with_context(|| {
-                format!("RPC authentication preflight failed for {}", self.base_url)
-            })?;
+            .with_context(|| format!("{check} failed for {}", self.base_url))?;
         let status = response.status();
         let text = response.text().await?;
         if status != 200 {
-            let message =
-                format!("RPC authentication preflight failed with status:{status}, body is {text}");
+            let message = format!("{check} failed with status:{status}, body is {text}");
             if retryable_status(status) {
                 return Err(Error::BackendUnavailable(message).into());
             }
             anyhow::bail!(message);
         }
 
-        let value: serde_json::Value = serde_json::from_str(&text).with_context(|| {
-            format!("RPC authentication preflight returned invalid JSON: {text}")
-        })?;
+        let mut value: serde_json::Value = serde_json::from_str(&text)
+            .with_context(|| format!("{check} returned invalid JSON: {text}"))?;
         if !value["error"].is_null() {
             if value["error"]["code"].as_i64() == Some(-28) {
                 return Err(Error::BackendUnavailable(format!(
-                    "RPC authentication preflight failed: {}",
+                    "{check} failed: {}",
                     value["error"]
                 ))
                 .into());
             }
-            anyhow::bail!("RPC authentication preflight failed: {}", value["error"]);
+            anyhow::bail!("{check} failed: {}", value["error"]);
         }
-        if value.get("result").is_none() {
-            anyhow::bail!("RPC authentication preflight returned JSON without result");
+        match value.get_mut("result") {
+            Some(result) => Ok(result.take()),
+            None => anyhow::bail!("{check} returned JSON without result"),
         }
-
-        Ok(())
     }
 
     pub(crate) async fn validate_backend(
@@ -156,6 +177,9 @@ impl Client {
             .await
             .map_err(BackendValidationError::classify)?;
         self.validate_network(network)
+            .await
+            .map_err(BackendValidationError::classify)?;
+        self.validate_txindex()
             .await
             .map_err(BackendValidationError::classify)
     }
@@ -1074,6 +1098,59 @@ mod test {
         assert!(err.to_string().contains("expects node chain main"));
         assert!(err.to_string().contains("backend reports signet"));
         handle.await.unwrap();
+    }
+
+    /// Validates a backend on the right network, answering `getindexinfo` with `index_info`
+    async fn validate_with_index_info(
+        status: &str,
+        index_info: &str,
+    ) -> Result<(), BackendValidationError> {
+        let (addr, handle) = spawn_node_responses(&[
+            ("200 OK", r#"{"result":{"version":280000},"error":null}"#),
+            (
+                "200 OK",
+                r#"{"chain":"main","blocks":1,"headers":1,"bestblockhash":"00000000839a8e6886ab5951d76f411475428afc90947ee320161bbf18eb6048"}"#,
+            ),
+            (status, index_info),
+        ])
+        .await;
+        let result = node_client(addr, false)
+            .validate_backend(Network::Bitcoin)
+            .await;
+        handle.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn backend_validation_accepts_txindex() {
+        for synced in [true, false] {
+            let info = format!(
+                r#"{{"result":{{"txindex":{{"synced":{synced},"best_block_height":1}}}},"error":null}}"#
+            );
+            validate_with_index_info("200 OK", &info).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn backend_validation_rejects_missing_txindex() {
+        for indexes in [
+            "{}",
+            r#"{"coinstatsindex":{"synced":true,"best_block_height":1}}"#,
+        ] {
+            let info = format!(r#"{{"result":{indexes},"error":null}}"#);
+            let err = validate_with_index_info("200 OK", &info).await.unwrap_err();
+            assert!(!err.is_retryable());
+            assert!(err.to_string().contains("txindex=1"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn backend_validation_retries_index_info_unavailable() {
+        let err = validate_with_index_info("503 Service Unavailable", "")
+            .await
+            .unwrap_err();
+        assert!(err.is_retryable());
+        assert!(err.to_string().contains("txindex check failed"), "{err}");
     }
 
     /// Default (pooled) behavior: sequential requests reuse a single keep-alive connection.

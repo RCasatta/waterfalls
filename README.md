@@ -120,7 +120,8 @@ docker load < result
 The Docker image exposes ports 3100-3107 for Liquid, Liquid Testnet, Elements
 Regtest, Bitcoin, Bitcoin Testnet, Bitcoin Regtest, Bitcoin Signet, and Bitcoin
 Testnet4 respectively. Waterfalls needs a node with the REST interface enabled
-(`rest=1`) and its RPC credentials, so a container must specify:
+(`rest=1`) and the transaction index (`txindex=1`), and its RPC credentials, so a
+container must specify:
 
 * `NETWORK`: the network to serve
 * `NODE_URL`: the node REST/RPC address, reachable from inside the container

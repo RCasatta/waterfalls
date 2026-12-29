@@ -1577,34 +1577,53 @@ async fn test_no_rest() {
     let _test_env = waterfalls::test_env::launch_with_node(elementsd, None, Family::Elements).await;
 }
 
-#[cfg(feature = "examine_logs")]
+#[cfg(feature = "test_env")]
 #[tokio::test]
-async fn test_no_txindex() {
-    use std::str::FromStr;
+async fn refuses_node_without_txindex() {
     let _ = env_logger::try_init();
 
-    // CODE duplicated from inner_launch, with rest=1 commented
-    let mut conf = bitcoind::Conf::default();
-    let args = vec![
+    let bitcoin_args = vec!["-regtest", "-fallbackfee=0.0001", "-rest=1"];
+    let elements_args = vec![
         "-fallbackfee=0.0001",
-        "-dustrelayfee=0.00000001",
         "-chain=liquidregtest",
         "-initialfreecoins=2100000000",
         "-validatepegin=0",
-        // "-txindex=1",
         "-rest=1",
     ];
-    conf.args = args;
-    conf.view_stdout = std::env::var("RUST_LOG").is_ok();
-    conf.network = "liquidregtest";
-    let exe = std::env::var("ELEMENTSD_EXEC").unwrap();
-    let elementsd = bitcoind::BitcoinD::with_conf(exe, &conf).unwrap();
-    let test_env = waterfalls::test_env::launch_with_node(elementsd, None, Family::Elements).await;
-    let txid = crate::be::Txid::from_str(
-        "0000000000000000000000000000000000000000000000000000000000000000",
-    )
-    .unwrap();
-    let _tx = test_env.client().tx(txid).await.unwrap();
+    for (exe, chain, node_args, network) in [
+        (
+            "BITCOIND_EXEC",
+            "regtest",
+            bitcoin_args,
+            Network::BitcoinRegtest,
+        ),
+        (
+            "ELEMENTSD_EXEC",
+            "liquidregtest",
+            elements_args,
+            Network::ElementsRegtest,
+        ),
+    ] {
+        let mut conf = bitcoind::Conf::default();
+        conf.args = node_args;
+        conf.network = chain;
+        let node = bitcoind::BitcoinD::with_conf(std::env::var(exe).unwrap(), &conf).unwrap();
+        let args = Arguments {
+            network,
+            node_url: Some(node.rpc_url()),
+            rpc_user_password_file: Some(node.params.cookie_file.clone()),
+            request_timeout_seconds: 10,
+            header_read_timeout_seconds: 10,
+            ..Arguments::default()
+        };
+
+        let server = waterfalls::server::inner_main(args, std::future::pending());
+        let err = timeout(Duration::from_secs(20), server)
+            .await
+            .expect("the server started, or keeps retrying")
+            .unwrap_err();
+        assert!(err.to_string().contains("txindex=1"), "{network}: {err}");
+    }
 }
 
 #[cfg(all(feature = "test_env", feature = "db"))]

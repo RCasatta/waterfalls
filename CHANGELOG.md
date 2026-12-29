@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** the server refuses to start if the node has no transaction index (`txindex=1`).
+  It started, but answered 404 for every confirmed transaction. An index still being built is
+  accepted with a warning. The RPC user must be allowed to call `getindexinfo`.
 - Error responses have `Cache-Control: no-store`. A cache could keep a 404 for a transaction after
   its broadcast.
 
