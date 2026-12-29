@@ -82,8 +82,7 @@ When adding a target, assert the bounds the server relies on, not only absence o
 ```bash
 cargo fmt                                # Format code (default rustfmt settings)
 cargo clippy                             # Lint
-cargo clippy --all-targets -- -D warnings # Lint, fail on warnings (CI enforced)
-cargo clippy --all-targets --features test_env -- -D warnings # Lint also the integration tests (not in CI)
+cargo clippy --all-targets --features test_env -- -D warnings # Lint, fail on warnings (CI enforced)
 ```
 
 No `rustfmt.toml` or `clippy.toml` — default settings are used.
@@ -177,7 +176,8 @@ Runs on push/PR to `master`:
 
 - **tests**: downloads bitcoind 28.0 & elementsd 23.2.4, runs `cargo test --features test_env`,
   also with `-- --ignored`, and the `reorg_crash_test` one
-- **checks**: `cargo check` with various feature combinations, and `cargo clippy --all-targets -- -D warnings`.
+- **checks**: `cargo check` with various feature combinations, and
+  `cargo clippy --all-targets --features test_env -- -D warnings`.
   `be/` and `server/` deny `clippy::unwrap_used` and `clippy::indexing_slicing` outside tests
 - **nix**: `nix build .` with cachix
 
