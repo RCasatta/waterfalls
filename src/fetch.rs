@@ -1,12 +1,14 @@
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     str::FromStr,
+    sync::{PoisonError, RwLock},
     time::Duration,
 };
 
 use anyhow::{anyhow, Context, Result};
 use elements::{encode::Decodable, BlockHash};
-use hyper::StatusCode;
+use hyper::{body::Bytes, StatusCode};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::json;
 use tokio::time::sleep;
@@ -54,7 +56,9 @@ impl std::fmt::Display for Error {
 pub struct Client {
     client: reqwest::Client,
     base_url: String,
-    rpc_user_password: Option<String>,
+    rpc_user_password: RwLock<Option<String>>,
+    /// Where the credentials come from, to read them again if the node refuses them
+    rpc_user_password_file: Option<PathBuf>,
 }
 
 const LOCAL: &str = "http://127.0.0.1";
@@ -95,7 +99,8 @@ impl Client {
         Ok(Client {
             client,
             base_url,
-            rpc_user_password,
+            rpc_user_password: RwLock::new(rpc_user_password),
+            rpc_user_password_file: args.rpc_user_password_file.clone(),
         })
     }
 
@@ -135,10 +140,7 @@ impl Client {
         });
         let data = serde_json::to_string(&data)?;
         let response = self
-            .client
-            .post(self.rpc_url())
-            .body(data)
-            .send()
+            .rpc(data)
             .await
             .with_context(|| format!("{check} failed for {}", self.base_url))?;
         let status = response.status();
@@ -189,13 +191,52 @@ impl Client {
         validate_node_chain(network, &chain_info.chain)
     }
 
-    fn rpc_url(&self) -> String {
-        let rpc_auth = self
+    /// Sends a request to the RPC interface of the node.
+    ///
+    /// The node writes a new cookie file every time it starts: if it refuses the credentials, they
+    /// are read again from the file, and the request is sent again if they changed.
+    async fn rpc(&self, data: String) -> reqwest::Result<reqwest::Response> {
+        let data = Bytes::from(data);
+        let user_password = self
             .rpc_user_password
-            .as_ref()
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
             .expect("validated by Arguments");
-        self.base_url
-            .replace("http://", &format!("http://{rpc_auth}@",))
+        let send = |user_password: &str| {
+            // not in the url, where some characters of the password would have a meaning
+            let (user, password) = user_password.split_once(':').unwrap_or((user_password, ""));
+            self.client
+                .post(&self.base_url)
+                .basic_auth(user, Some(password))
+                .body(data.clone())
+                .send()
+        };
+        let response = send(&user_password).await?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            if let Some(new) = self.reload_rpc_user_password(&user_password) {
+                return send(&new).await;
+            }
+        }
+        Ok(response)
+    }
+
+    /// The credentials in the file, if they are not the `refused` ones
+    fn reload_rpc_user_password(&self, refused: &str) -> Option<String> {
+        let path = self.rpc_user_password_file.as_ref()?;
+        let content = std::fs::read_to_string(path)
+            .inspect_err(|e| log::warn!("cannot read again {}: {e}", path.display()))
+            .ok()?;
+        let new = content.trim();
+        if new.is_empty() || new == refused {
+            return None;
+        }
+        log::info!("the rpc credentials in {} changed", path.display());
+        *self
+            .rpc_user_password
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(new.to_string());
+        Some(new.to_string())
     }
 
     // `curl http://127.0.0.1:7041/rest/blockhashbyheight/0.hex`
@@ -503,7 +544,6 @@ impl Client {
     pub async fn broadcast(&self, tx: &be::Transaction) -> Result<crate::be::Txid> {
         let tx_hex = tx.serialize_hex();
 
-        let url = self.rpc_url();
         log::info!("broadcasting to url {}", self.base_url);
 
         let data = json!({
@@ -515,7 +555,7 @@ impl Client {
         log::trace!("data {data:?}");
         let data = serde_json::to_string(&data)?;
 
-        let response = self.client.post(&url).body(data).send().await?;
+        let response = self.rpc(data).await?;
         let status = response.status();
         let text = response.text().await?;
         if status != 200 {
@@ -550,7 +590,6 @@ impl Client {
     /// Estimating requires RPC (estimatesmartfee) to avoid multiple requests for
     /// different targets with a single batch RPC request.
     pub async fn fee_estimates(&self) -> Result<HashMap<u16, f64>> {
-        let url = self.rpc_url();
         log::info!("fetching fee estimates from {}", self.base_url);
 
         let batch: Vec<serde_json::Value> = CONF_TARGETS
@@ -566,7 +605,7 @@ impl Client {
             .collect();
         let data = serde_json::to_string(&batch)?;
 
-        let response = self.client.post(&url).body(data).send().await?;
+        let response = self.rpc(data).await?;
         let status = response.status();
         let text = response.text().await?;
         if status != 200 {
@@ -975,6 +1014,64 @@ mod test {
         let err = client.authenticated_rpc_preflight().await.unwrap_err();
         assert!(err.to_string().contains("status:401 Unauthorized"));
         handle.await.unwrap();
+    }
+
+    /// The node writes a new cookie when it restarts
+    #[tokio::test]
+    async fn rpc_credentials_are_read_again_when_refused() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // `user:n/w@:%41`, the only credentials accepted, with characters special in a url
+        let accepted = "authorization: Basic dXNlcjpuL3dAOiU0MQ==";
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut request = Vec::new();
+                while !request.ends_with(b"}") {
+                    assert_ne!(socket.read_buf(&mut request).await.unwrap(), 0);
+                }
+                let request = String::from_utf8(request).unwrap();
+                let (status, body) = if request.contains(accepted) {
+                    ("200 OK", r#"{"result":{},"error":null}"#)
+                } else {
+                    ("401 Unauthorized", "")
+                };
+                let len = body.len();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}"
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let requests = || requests.load(std::sync::atomic::Ordering::SeqCst);
+
+        let cookie = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(cookie.path(), "user:old").unwrap();
+        let client = Client::new(&Arguments {
+            network: Network::Bitcoin,
+            node_url: Some(format!("http://{addr}")),
+            rpc_user_password_file: Some(cookie.path().to_path_buf()),
+            request_timeout_seconds: 30,
+            ..Arguments::default()
+        })
+        .unwrap();
+
+        // the same credentials are not tried again
+        let err = client.authenticated_rpc_preflight().await.unwrap_err();
+        assert!(err.to_string().contains("status:401 Unauthorized"));
+        assert_eq!(requests(), 1);
+
+        std::fs::write(cookie.path(), "user:n/w@:%41\n").unwrap();
+        client.authenticated_rpc_preflight().await.unwrap();
+        assert_eq!(requests(), 3);
+
+        // the new ones are kept
+        client.authenticated_rpc_preflight().await.unwrap();
+        assert_eq!(requests(), 4);
     }
 
     #[tokio::test]

@@ -126,7 +126,9 @@ container must specify:
 * `NETWORK`: the network to serve
 * `NODE_URL`: the node REST/RPC address, reachable from inside the container
   (`127.0.0.1` is the container itself)
-* `RPC_USER_PASSWORD_FILE`: the node cookie file, mounted into the container
+* `RPC_USER_PASSWORD_FILE`: the node cookie file, mounted into the container. The node replaces it
+  when it restarts, and a container with the file mounted keeps seeing the old one: restart it too,
+  or mount the directory of a cookie file set with `rpccookiefile`
 * `LISTEN`: `0.0.0.0:<port>`, because the default `127.0.0.1` is not reachable
   through the published port
 

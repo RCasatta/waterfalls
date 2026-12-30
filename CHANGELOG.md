@@ -20,6 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The nix Docker image is smaller: rocksdb is statically linked, instead of including the whole
   rocksdb package. The version is the same and existing databases can be opened.
 
+### Fixed
+
+- After a restart of the node, `POST /tx` and `/fee-estimates` failed until the server was restarted
+  too, when the credentials were in the cookie file: the node writes a new one every time. The file
+  given with `--rpc-user-password-file` is read again when the node refuses the credentials.
+- **Breaking:** RPC credentials with characters special in a URL, such as `/` or `@`, work as they
+  are. Percent-encoded ones must be replaced with the plain ones.
+
 ## [0.12.0] - 2026-12-29
 
 ### Added
