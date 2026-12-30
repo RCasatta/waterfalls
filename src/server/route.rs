@@ -2095,7 +2095,7 @@ impl DerivationBudget {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::server::subscription::Subscriptions;
 
@@ -3767,7 +3767,7 @@ mod tests {
         assert_eq!(node.started(), 1);
     }
 
-    fn route_test_state() -> State {
+    pub(crate) fn route_test_state() -> State {
         route_test_state_with_max_scripts(100)
     }
 

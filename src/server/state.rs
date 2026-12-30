@@ -31,6 +31,8 @@ use super::{sign::p2pkh, Error};
 
 const DESCRIPTOR_METRICS_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 const DESCRIPTOR_METRICS_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Max blocks between the tip of the node and the indexed one for [`State::final_height`]
+const MAX_TIP_DISTANCE: i64 = 10;
 
 pub struct State {
     /// An asymmetric encryption key, the public key is used to optionally encrypt the descriptor field so that it's harder to leak it.
@@ -132,8 +134,34 @@ impl State {
             return None;
         }
         let tip = (blocks_hash_ts.len() as u32).checked_sub(1)?;
+        Some(self.is_height_final(tip, height))
+    }
+
+    fn is_height_final(&self, tip: u32, height: u32) -> bool {
         let keep_heights = self.reorg_data_keep_heights;
-        Some(keep_heights > 0 && !within_reorg_window(tip, height, keep_heights))
+        keep_heights > 0 && !within_reorg_window(tip, height, keep_heights)
+    }
+
+    /// The height of the block with the given hash if it's in the indexed chain and final, see
+    /// [`State::is_final`].
+    ///
+    /// `confirmations` are the ones seen by the node. They give the height without an index by
+    /// hash, which would take hundreds of MB, but only about: the tip of the node may not be the
+    /// indexed one. So the hash is searched in the blocks around, and a final block is not found
+    /// if the two tips are more than [`MAX_TIP_DISTANCE`] apart.
+    pub async fn final_height(&self, hash: BlockHash, confirmations: u32) -> Option<u32> {
+        if confirmations == 0 {
+            return None; // stale
+        }
+        let blocks_hash_ts = self.blocks_hash_ts.lock().await;
+        let tip = blocks_hash_ts.len().checked_sub(1)?;
+        // the height if the tips are the same, negative if the node is ahead of a short chain
+        let expected = tip as i64 + 1 - i64::from(confirmations);
+        let start = usize::try_from((expected - MAX_TIP_DISTANCE).max(0)).ok()?;
+        let end = usize::try_from(expected + MAX_TIP_DISTANCE).ok()?.min(tip);
+        let blocks = blocks_hash_ts.get(start..=end)?;
+        let height = (start + blocks.iter().position(|b| b.0 == hash)?) as u32;
+        self.is_height_final(tip as u32, height).then_some(height)
     }
 
     pub async fn tip(&self) -> Option<crate::BlockMeta> {
@@ -500,6 +528,49 @@ mod tests {
         assert_eq!(blocks_hash_ts.len(), 2);
         assert_eq!(blocks_hash_ts[1].0, meta2.hash());
         assert_eq!(blocks_hash_ts[1].1, meta2.timestamp());
+    }
+
+    #[tokio::test]
+    async fn final_height_searches_around_the_confirmations() {
+        let hash = |n: u32| BlockHash::from_str(&format!("{n:064x}")).unwrap();
+        let mut state = crate::server::route::tests::route_test_state();
+        assert_eq!(state.reorg_data_keep_heights, 6);
+        assert!(state.final_height(hash(0), 1).await.is_none());
+
+        let tip = 50;
+        for height in 0..=tip {
+            let meta = BlockMeta::new(height, hash(height), 0);
+            state.set_hash_ts(&meta).await;
+        }
+        // the block at `height`, with the tip of the node `distance` blocks from the indexed one
+        let get = |state: &State, height: u32, distance: i64| {
+            let confirmations = i64::from(tip) + distance + 1 - i64::from(height);
+            let found = state.final_height(hash(height), confirmations as u32);
+            futures_util::FutureExt::now_or_never(found).unwrap()
+        };
+        for height in [0, 1, 20, 44] {
+            for distance in [0, 1, 10, -1, -5] {
+                assert_eq!(get(&state, height, distance), Some(height));
+            }
+            assert_eq!(get(&state, height, 11), None);
+        }
+        assert!(get(&state, 20, -10).is_some());
+        assert_eq!(get(&state, 20, -11), None);
+        assert_eq!(get(&state, 0, 1_000_000), None);
+
+        // not deep enough, whatever the tip of the node is
+        for height in [45, 50] {
+            for distance in [0, 10] {
+                assert_eq!(get(&state, height, distance), None);
+            }
+        }
+        // stale for the node, not in the indexed chain, not indexed yet
+        assert!(state.final_height(hash(20), 0).await.is_none());
+        assert!(state.final_height(hash(99), 31).await.is_none());
+        assert_eq!(get(&state, 51, 1), None);
+
+        state.reorg_data_keep_heights = 0;
+        assert_eq!(get(&state, 20, 0), None);
     }
 
     #[test]
