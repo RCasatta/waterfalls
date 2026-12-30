@@ -348,6 +348,22 @@ Returns the raw transaction data.
 
 **Response:** Binary transaction data (application/octet-stream)
 
+When the block of the transaction is too deep to be reorged out, it's in the headers, with the same
+values of the [status](#get-transaction-status):
+
+```
+X-Block-Height: 102
+X-Block-Hash: <hash>
+X-Block-Time: 1798468297
+```
+
+The headers are optional: without them the transaction may still be confirmed, ask for its status.
+They are missing if the block is less than `--reorg-data-keep-heights` (default 6) blocks below the
+tip, always if the option is 0 or without `--db-dir`, and while the server is indexing blocks far
+from the tip of the node.
+
+The response is immutable with the headers, and cacheable for `--cache-control-seconds` without.
+
 ### Get Transaction Status
 ```
 GET /tx/{txid}/status

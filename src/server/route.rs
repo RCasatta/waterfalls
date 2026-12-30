@@ -66,6 +66,7 @@ const MAX_TX_BODY_SIZE: usize = 1024 * 1024; // 1MB limit for transaction broadc
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30); // timeout for reading request body
 const FEE_ESTIMATES_TTL: u32 = 30; // cache fee estimates for 30 seconds
 const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+const EXPOSED_HEADERS: &str = "Retry-After, X-Block-Height, X-Block-Hash, X-Block-Time";
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const SSE_KEEPALIVE: &[u8] = b": keepalive\n\n";
 /// Attempts of a waterfalls scan before giving up when blocks are indexed while it runs
@@ -354,7 +355,7 @@ pub async fn route(
 
                 (Some(""), Some("tx"), Some(v), Some("raw"), None) => {
                     let txid = crate::be::Txid::from_str(v).map_err(|_| Error::InvalidTxid)?;
-                    handle_tx_raw(client, txid, network.into()).await
+                    handle_tx_raw(state, client, txid, network.into()).await
                 }
                 (Some(""), Some("tx"), Some(v), Some("status"), None) => {
                     let txid = crate::be::Txid::from_str(v).map_err(|_| Error::InvalidTxid)?;
@@ -775,12 +776,15 @@ fn confirmed_json_resp(state: &State, json: String, is_final: bool) -> Result<Re
     any_resp(body, StatusCode::OK, Some(content), cache, None)
 }
 
+/// The raw transaction, with its block in the headers if it's final. Otherwise the client has to ask
+/// for the status, and the response is cached for a short time to not hide the headers later.
 async fn handle_tx_raw(
+    state: &Arc<State>,
     client: &NodeClient,
     txid: crate::be::Txid,
     family: Family,
 ) -> Result<Resp, Error> {
-    let TxWithBlock { tx, .. } = client
+    let TxWithBlock { tx, block } = client
         .within(|node| node.tx_with_block(txid, family))
         .await?
         .map_err(|e| {
@@ -791,9 +795,26 @@ async fn handle_tx_raw(
                 _ => Error::NodeUnavailable,
             }
         })?;
+    let height = match &block {
+        Some(b) => state.final_height(b.hash, b.confirmations).await,
+        None => None,
+    };
+
+    let (body, content) = (tx.serialize(), "application/octet-stream");
+    let (Some(height), Some(block)) = (height, block) else {
+        let cache = Some(state.cache_control_seconds);
+        return any_resp(body, StatusCode::OK, Some(content), cache, None);
+    };
     // Transaction URLs are treated as content-addressed by txid. The txid does not commit to
     // witness data, but we intentionally disregard that distinction for caching purposes.
-    immutable_resp(tx.serialize(), "application/octet-stream")
+    let mut response = immutable_resp(body, content)?;
+    let hash = header::HeaderValue::from_str(&block.hash.to_string());
+    let headers = response.headers_mut();
+    headers.insert("X-Block-Height", height.into());
+    headers.insert("X-Block-Hash", hash.map_err(|_| Error::Other)?);
+    // not the indexed time, which is missing for the genesis block
+    headers.insert("X-Block-Time", block.time.into());
+    Ok(response)
 }
 
 async fn handle_tx_status(
@@ -2014,10 +2035,10 @@ fn add_cors_headers(response: &mut Resp) {
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         header::HeaderValue::from_static("Content-Type"),
     );
-    // Let browser clients read when to retry a 503
+    // Let browser clients read when to retry a 503, and the block of a raw transaction
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        header::HeaderValue::from_static("Retry-After"),
+        header::HeaderValue::from_static(EXPOSED_HEADERS),
     );
 }
 
@@ -3313,6 +3334,103 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn raw_tx_has_its_block_when_final() {
+        let tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn::default()],
+            output: vec![],
+        };
+        let (raw, hex) = (
+            bitcoin::consensus::serialize(&tx),
+            bitcoin::consensus::encode::serialize_hex(&tx),
+        );
+        let txid = tx.compute_txid();
+        let hash = |n: u32| BlockHash::from_str(&format!("{n:064x}")).unwrap();
+
+        // the reply of the node, to the RPC
+        let reply = Arc::new(std::sync::Mutex::new(String::new()));
+        let served = reply.clone();
+        let node = spawn_fake_node_with(
+            move |req| {
+                assert!(req.contains("getrawtransaction"), "{req}");
+                served.lock().unwrap().clone()
+            },
+            true,
+        )
+        .await;
+        node.hold.as_ref().unwrap().add_permits(100);
+        let (server_addr, state) = spawn_route_server(&node, 8, Duration::from_millis(300)).await;
+        let url = &format!("http://{server_addr}/tx/{txid}/raw");
+        let get = || async move {
+            let response = reqwest::get(url).await.unwrap();
+            let headers = response.headers().clone();
+            let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap().to_string());
+            let block = ["x-block-height", "x-block-hash", "x-block-time"].map(header);
+            let cache = header("cache-control").unwrap();
+            let status = response.status().as_u16();
+            (status, response.bytes().await.unwrap(), cache, block)
+        };
+        let set_result = |fields: String| {
+            *reply.lock().unwrap() =
+                format!(r#"{{"result":{{"hex":"{hex}"{fields}}},"error":null,"id":"x"}}"#);
+        };
+        let in_block = |n: u32, confirmations: u32| {
+            let block_hash = hash(n);
+            set_result(format!(
+                r#","blockhash":"{block_hash}","confirmations":{confirmations},"blocktime":7"#
+            ));
+        };
+        let without_block = (
+            200,
+            Bytes::from(raw.clone()),
+            "public, max-age=5".to_string(),
+            [None, None, None],
+        );
+        let block_1 = [
+            Some("1".to_string()),
+            Some(hash(1).to_string()),
+            Some("7".to_string()),
+        ];
+        let with_block = (
+            200,
+            Bytes::from(raw),
+            IMMUTABLE_CACHE_CONTROL.to_string(),
+            block_1,
+        );
+
+        // in the mempool
+        set_result(String::new());
+        assert_eq!(get().await, without_block);
+
+        // nothing indexed yet, then recent
+        in_block(1, 6);
+        assert_eq!(get().await, without_block);
+        for height in 0..=6 {
+            let meta = crate::store::BlockMeta::new(height, hash(height), 0);
+            state.set_hash_ts(&meta).await;
+        }
+        assert_eq!(get().await, without_block);
+
+        // the node is a block ahead, but it's the depth in the index that counts
+        in_block(1, 7);
+        assert_eq!(get().await, without_block);
+        let meta = crate::store::BlockMeta::new(7, hash(7), 0);
+        state.set_hash_ts(&meta).await;
+        assert_eq!(get().await, with_block);
+
+        // stale for the node, not in the indexed chain
+        let stale = hash(1);
+        set_result(format!(r#","blockhash":"{stale}","confirmations":0"#));
+        assert_eq!(get().await, without_block);
+        in_block(99, 7);
+        assert_eq!(get().await, without_block);
+
+        // every response took a single request to the node
+        assert_eq!(node.started(), 7);
+    }
+
+    #[tokio::test]
     async fn raw_tx_rpc_errors() {
         let reply = Arc::new(std::sync::Mutex::new(String::new()));
         let served = reply.clone();
@@ -3642,7 +3760,7 @@ pub(crate) mod tests {
         assert_eq!(response.headers()[header::CONNECTION], "close");
         assert_eq!(
             response.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
-            "Retry-After"
+            "Retry-After, X-Block-Height, X-Block-Hash, X-Block-Time"
         );
         assert!(response.extensions().get::<SubscriptionStream>().is_none());
     }

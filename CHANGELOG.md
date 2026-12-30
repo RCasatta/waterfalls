@@ -11,11 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Multi-arch (amd64 and arm64) Docker images built with nix, published on tags
   as `ghcr.io/rcasatta/waterfalls`.
+- `/tx/<txid>/raw` returns the block of the transaction in the `X-Block-Height`, `X-Block-Hash` and
+  `X-Block-Time` headers, when it's too deep to be reorged out. Clients can skip the request to
+  `/tx/<txid>/status`, needed only without the headers.
 
 ### Changed
 
 - **Breaking:** `/tx/<txid>/raw` gets the transaction via RPC instead of REST, so the RPC user must
   be allowed to call `getrawtransaction`, if the node restricts it with `rpcwhitelist`.
+- `/tx/<txid>/raw` responses are immutable only when they have the block in the headers, otherwise
+  they are cached for `--cache-control-seconds`. They were always immutable.
 - **Breaking:** the nix Docker image has the `waterfalls` binary as entrypoint, like the Dockerfile
   one, so options can be passed directly: `docker run <image> --network liquid`. Commands that
   include the binary path must drop it, and a shell needs `--entrypoint bash`.

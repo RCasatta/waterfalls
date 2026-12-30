@@ -1446,6 +1446,84 @@ async fn do_test_tx_status(test_env: waterfalls::test_env::TestEnv) {
     test_env.shutdown().await;
 }
 
+#[cfg(all(feature = "test_env", feature = "db"))]
+#[tokio::test]
+async fn raw_tx_headers_bitcoin() {
+    let _ = env_logger::try_init();
+    do_test_raw_tx_headers("BITCOIND_EXEC", Family::Bitcoin).await;
+}
+
+#[cfg(all(feature = "test_env", feature = "db"))]
+#[tokio::test]
+async fn raw_tx_headers_elements() {
+    let _ = env_logger::try_init();
+    do_test_raw_tx_headers("ELEMENTSD_EXEC", Family::Elements).await;
+}
+
+/// With a db, which has a depth making a block final: the default is 6 blocks below the tip.
+#[cfg(all(feature = "test_env", feature = "db"))]
+async fn do_test_raw_tx_headers(exe: &str, family: Family) {
+    let tempdir = tempfile::TempDir::new().unwrap();
+    let path = Some(tempdir.path().to_path_buf());
+    let test_env = waterfalls::test_env::launch(std::env::var(exe).unwrap(), path, family).await;
+    let (client, base_url) = (test_env.client(), test_env.base_url());
+    let node_url = test_env.node().rpc_url();
+
+    // the block in the headers, after checking the body and the cache
+    let block = |txid: be::Txid| {
+        let node_url = node_url.clone();
+        async move {
+            let response = reqwest::get(format!("{base_url}/tx/{txid}/raw"));
+            let response = response.await.unwrap();
+            assert_eq!(response.status(), 200);
+            let headers = response.headers().clone();
+            let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap().to_string());
+            let block = ["x-block-height", "x-block-hash", "x-block-time"].map(header);
+            let immutable = header("cache-control").is_some_and(|c| c.contains("immutable"));
+            assert_eq!(immutable, block[0].is_some());
+
+            let from_node = reqwest::get(format!("{node_url}/rest/tx/{txid}.bin"));
+            let from_node = from_node.await.unwrap().bytes().await.unwrap();
+            assert_eq!(response.bytes().await.unwrap(), from_node);
+            block
+        }
+    };
+    let from_status = |txid: be::Txid| async move {
+        let path = format!("/tx/{txid}/status");
+        let (_, status) = client.get_path(&path).await.unwrap();
+        let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+        [
+            Some(status["block_height"].to_string()),
+            status["block_hash"].as_str().map(str::to_string),
+            Some(status["block_time"].to_string()),
+        ]
+    };
+    let none = [None, None, None];
+
+    let address = test_env.get_new_address(None);
+    let txid = test_env.send_to(&address, 100_000);
+    assert_eq!(block(txid).await, none);
+
+    test_env.node_generate(6).await;
+    assert_eq!(block(txid).await, none);
+
+    test_env.node_generate(1).await;
+    assert_eq!(block(txid).await, from_status(txid).await);
+
+    let (_, genesis) = client.get_path("/block-height/0").await.unwrap();
+    let coinbase = test_env.block_txids(genesis.parse().unwrap())[0];
+    match family {
+        // the node doesn't return it
+        Family::Bitcoin => {
+            let response = client.get_path(&format!("/tx/{coinbase}/raw")).await;
+            assert_eq!(response.unwrap(), (404, "CannotFindTx".to_string()));
+        }
+        Family::Elements => assert_eq!(block(coinbase).await, from_status(coinbase).await),
+    }
+
+    test_env.shutdown().await;
+}
+
 #[cfg(feature = "test_env")]
 #[tokio::test]
 async fn merkle_proof_bitcoin() {
