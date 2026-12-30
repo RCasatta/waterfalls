@@ -324,11 +324,17 @@ impl TxSeen {
 }
 
 lazy_static! {
-    pub(crate) static ref WATERFALLS_COUNTER: Counter = register_counter!(opts!(
+    static ref WATERFALLS_COUNTER: Counter = register_counter!(opts!(
         "waterfalls_requests_total",
         "Number of waterfalls requests made.",
         labels! {"handler" => "all",}
     ))
+    .unwrap();
+    static ref WATERFALLS_REQUESTS_BY_TYPE_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "waterfalls_requests_by_type_total",
+        "Number of successful waterfalls requests by type: descriptor, addresses or last_used_index.",
+        &["type"]
+    )
     .unwrap();
     pub(crate) static ref BLOCKCHAIN_TIP: IntGauge =
         register_int_gauge!(opts!("blockchain_tip", "Blockchain tip height.")).unwrap();
@@ -395,6 +401,14 @@ lazy_static! {
             &["range"]
         )
         .unwrap();
+}
+
+/// Count a successful request, both in the total and by its type
+pub(crate) fn inc_requests_counter(request_type: &str) {
+    crate::WATERFALLS_COUNTER.inc();
+    crate::WATERFALLS_REQUESTS_BY_TYPE_COUNTER
+        .with_label_values(&[request_type])
+        .inc();
 }
 
 pub(crate) fn cache_counter(cache_name: &str, hit_miss: bool) {
@@ -573,6 +587,7 @@ mod tests {
         set_unique_descriptors(7);
         set_descriptor_max_used_index_buckets([20, 30, 40, 1001]);
         inc_subscription_notification_counter("mempool", "queued");
+        inc_requests_counter("addresses");
 
         let metric_names = prometheus::gather()
             .into_iter()
@@ -584,6 +599,7 @@ mod tests {
             metric_names.contains(&"waterfalls_descriptor_max_used_index_descriptors".to_string())
         );
         assert!(metric_names.contains(&"waterfalls_subscription_notifications_total".to_string()));
+        assert!(metric_names.contains(&"waterfalls_requests_by_type_total".to_string()));
         #[cfg(target_os = "linux")]
         assert!(metric_names.contains(&"process_resident_memory_bytes".to_string()));
     }

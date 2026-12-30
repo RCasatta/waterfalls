@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Multi-arch (amd64 and arm64) Docker images built with nix, published on tags
   as `ghcr.io/rcasatta/waterfalls`.
+- `waterfalls_requests_by_type_total` Prometheus metric counts the successful requests by `type`:
+  `descriptor`, `addresses` or `last_used_index`. Every page of a paginated request is counted.
 
 ### Changed
 

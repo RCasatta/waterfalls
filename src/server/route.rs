@@ -1051,7 +1051,11 @@ async fn handle_waterfalls_req(
         start.elapsed(),
         derivations_duration
     );
-    crate::WATERFALLS_COUNTER.inc();
+    crate::inc_requests_counter(if is_descriptor {
+        "descriptor"
+    } else {
+        "addresses"
+    });
     timer.observe_duration();
 
     let mut response = any_resp(
@@ -1400,7 +1404,7 @@ async fn handle_last_used_index(
         internal_last_used,
         start.elapsed()
     );
-    crate::WATERFALLS_COUNTER.inc();
+    crate::inc_requests_counter("last_used_index");
     timer.observe_duration();
 
     any_resp(
