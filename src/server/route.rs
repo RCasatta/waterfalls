@@ -1,6 +1,6 @@
 use crate::{
     be,
-    fetch::Client,
+    fetch::{Client, TxWithBlock},
     server::{
         derivation_cache::DerivationCache, merkle_proof::MerkleProof, sign::sign_response, Error,
         State,
@@ -354,24 +354,7 @@ pub async fn route(
 
                 (Some(""), Some("tx"), Some(v), Some("raw"), None) => {
                     let txid = crate::be::Txid::from_str(v).map_err(|_| Error::InvalidTxid)?;
-                    let tx = match client.within(|node| node.tx(txid, network.into())).await? {
-                        Ok(tx) => tx,
-                        Err(e) => {
-                            log::warn!(
-                                "Cannot find tx, is the node running and txindex=1 ? error: {e:?}"
-                            );
-                            // a failing node must not be reported as a tx that does not exist
-                            return Err(match e.downcast_ref() {
-                                Some(crate::fetch::Error::TxNotFound(_, _)) => Error::CannotFindTx,
-                                _ => Error::NodeUnavailable,
-                            });
-                        }
-                    };
-                    let result = tx.serialize();
-                    // Transaction URLs are treated as content-addressed by txid. The txid does not
-                    // commit to witness data, but we intentionally disregard that distinction for
-                    // caching purposes.
-                    immutable_resp(result, "application/octet-stream")
+                    handle_tx_raw(client, txid, network.into()).await
                 }
                 (Some(""), Some("tx"), Some(v), Some("status"), None) => {
                     let txid = crate::be::Txid::from_str(v).map_err(|_| Error::InvalidTxid)?;
@@ -790,6 +773,27 @@ fn confirmed_json_resp(state: &State, json: String, is_final: bool) -> Result<Re
     }
     let cache = Some(state.cache_control_seconds);
     any_resp(body, StatusCode::OK, Some(content), cache, None)
+}
+
+async fn handle_tx_raw(
+    client: &NodeClient,
+    txid: crate::be::Txid,
+    family: Family,
+) -> Result<Resp, Error> {
+    let TxWithBlock { tx, .. } = client
+        .within(|node| node.tx_with_block(txid, family))
+        .await?
+        .map_err(|e| {
+            log::warn!("Cannot find tx, is the node running and txindex=1 ? error: {e:?}");
+            // a failing node must not be reported as a tx that does not exist
+            match e.downcast_ref() {
+                Some(crate::fetch::Error::TxNotFound(_, _)) => Error::CannotFindTx,
+                _ => Error::NodeUnavailable,
+            }
+        })?;
+    // Transaction URLs are treated as content-addressed by txid. The txid does not commit to
+    // witness data, but we intentionally disregard that distinction for caching purposes.
+    immutable_resp(tx.serialize(), "application/octet-stream")
 }
 
 async fn handle_tx_status(
@@ -3308,6 +3312,71 @@ mod tests {
         assert_eq!(get("abc".to_string()).await.0, 400);
     }
 
+    #[tokio::test]
+    async fn raw_tx_rpc_errors() {
+        let reply = Arc::new(std::sync::Mutex::new(String::new()));
+        let served = reply.clone();
+        let node = spawn_fake_node_with(move |_| served.lock().unwrap().clone(), true).await;
+        node.hold.as_ref().unwrap().add_permits(100);
+        let (server_addr, _) = spawn_route_server(&node, 8, Duration::from_millis(300)).await;
+        let url = format!("http://{server_addr}/tx/{}/raw", "00".repeat(32));
+
+        // the node answers the errors of the RPC with a 500
+        node.set_status(500);
+        for (code, status, body) in [
+            (-5, 404, "CannotFindTx"),
+            (-1, 503, "NodeUnavailable"),
+            (-28, 503, "NodeUnavailable"),
+        ] {
+            *reply.lock().unwrap() = format!(
+                r#"{{"result":null,"error":{{"code":{code},"message":"failure"}},"id":"x"}}"#
+            );
+            let response = reqwest::get(&url).await.unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+            assert_eq!(response.text().await.unwrap(), body);
+        }
+    }
+
+    /// The RPC refuses to return the genesis coinbase, REST returns it if it's indexed.
+    #[tokio::test]
+    async fn raw_genesis_coinbase_comes_from_rest() {
+        // the body is served as text: a transaction whose bytes are all ascii
+        let raw = String::from_utf8(bitcoin::consensus::serialize(&bitcoin::Transaction {
+            version: bitcoin::transaction::Version::ONE,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint {
+                    txid: bitcoin::Txid::from_str(&"00".repeat(32)).unwrap(),
+                    vout: 0,
+                },
+                sequence: bitcoin::Sequence::ZERO,
+                ..Default::default()
+            }],
+            output: vec![],
+        }))
+        .unwrap();
+        let body = raw.clone();
+        let node = spawn_fake_node_with(
+            move |req| {
+                if req.contains("/rest/tx/") {
+                    return body.clone();
+                }
+                let message = "The genesis block coinbase is not considered an ordinary \
+                               transaction and cannot be retrieved";
+                format!(r#"{{"result":null,"error":{{"code":-5,"message":"{message}"}}}}"#)
+            },
+            false,
+        )
+        .await;
+        let (server_addr, _) = spawn_route_server(&node, 1, Duration::from_secs(5)).await;
+        let url = format!("http://{server_addr}/tx/{}/raw", "00".repeat(32));
+        let response = reqwest::get(url).await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.text().await.unwrap(), raw);
+        assert_eq!(node.started(), 2);
+    }
+
     /// The txids of a block are requested once for all its transactions, and a cached block is
     /// still checked against the indexed chain.
     #[tokio::test]
@@ -3621,15 +3690,15 @@ mod tests {
         };
         let tx = format!("/tx/{hash}/raw");
         let header = format!("/block/{hash}/header");
-        let tx_not_found = (404, false, "CannotFindTx".to_string());
         let header_not_found = (404, false, "CannotFindBlockHeader".to_string());
         let unavailable = (503, true, "NodeUnavailable".to_string());
 
         assert_eq!(get(header.clone()).await, header_not_found);
 
         node.set_status(404);
-        assert_eq!(get(tx.clone()).await, tx_not_found);
         assert_eq!(get(header.clone()).await, header_not_found);
+        // not the answer of the RPC to an unknown transaction
+        assert_eq!(get(tx.clone()).await, unavailable);
 
         node.set_status(500);
         assert_eq!(get(tx).await, unavailable);

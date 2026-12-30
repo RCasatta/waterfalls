@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** `/tx/<txid>/raw` gets the transaction via RPC instead of REST, so the RPC user must
+  be allowed to call `getrawtransaction`, if the node restricts it with `rpcwhitelist`.
 - **Breaking:** the nix Docker image has the `waterfalls` binary as entrypoint, like the Dockerfile
   one, so options can be passed directly: `docker run <image> --network liquid`. Commands that
   include the binary path must drop it, and a shell needs `--entrypoint bash`.

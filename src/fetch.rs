@@ -156,7 +156,7 @@ impl Client {
         let mut value: serde_json::Value = serde_json::from_str(&text)
             .with_context(|| format!("{check} returned invalid JSON: {text}"))?;
         if !value["error"].is_null() {
-            if value["error"]["code"].as_i64() == Some(-28) {
+            if value["error"]["code"].as_i64() == Some(RPC_IN_WARMUP) {
                 return Err(Error::BackendUnavailable(format!(
                     "{check} failed: {}",
                     value["error"]
@@ -496,6 +496,69 @@ impl Client {
         }
     }
 
+    /// The transaction and its block, in a single request.
+    ///
+    /// It goes through the RPC interface: via REST the binary format doesn't have the block, and
+    /// the JSON one has only its hash.
+    pub async fn tx_with_block(
+        &self,
+        txid: crate::be::Txid,
+        family: Family,
+    ) -> Result<TxWithBlock> {
+        let node = format!("getrawtransaction at {}", self.base_url);
+        let data = json!({
+            "jsonrpc": "1.0",
+            "id": "waterfalls-tx",
+            "method": "getrawtransaction",
+            "params": [txid, true],
+        });
+        let data = serde_json::to_string(&data)?;
+
+        loop {
+            let resp = self.rpc(data.clone()).await?;
+            let status = resp.status();
+            if status == 503 {
+                log::warn!("{node} returned 503 service unavailable, retrying in one second");
+                sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            let bytes = resp.bytes().await?;
+            // an RPC error has a status other than 200, with the details in the body
+            let reply: RawTxReply = match serde_json::from_slice(&bytes) {
+                Ok(reply) => reply,
+                Err(_) if status != 200 => return Err(Error::UnexpectedStatus(node, status).into()),
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("failing converting the reply of {node}"))
+                }
+            };
+            return match (reply.result, reply.error) {
+                (_, Some(e)) if e.code == RPC_IN_WARMUP => {
+                    log::warn!("{node} failed, the node is starting, retrying in one second");
+                    sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+                // The RPC refuses to return this transaction, REST does it if it's indexed
+                (_, Some(e))
+                    if e.code == RPC_INVALID_ADDRESS_OR_KEY
+                        && e.message.contains("genesis block coinbase") =>
+                {
+                    let tx = self.tx(txid, family).await?;
+                    Ok(TxWithBlock { tx, block: None })
+                }
+                (_, Some(e)) if e.code == RPC_INVALID_ADDRESS_OR_KEY => {
+                    Err(Error::TxNotFound(node, txid).into())
+                }
+                (_, Some(e)) => Err(anyhow!("{node} failed: {} {}", e.code, e.message)),
+                (Some(result), None) => Ok(TxWithBlock {
+                    tx: be::Transaction::from_str(&result.hex, family)?,
+                    block: result.block(),
+                }),
+                (None, None) => Err(anyhow!("{node} returned no result, status {status}")),
+            };
+        }
+    }
+
     /// GET /rest/tx/<TX-HASH>.json
     ///
     /// Returns the hash of the block including the transaction, `None` if it's in the mempool.
@@ -768,6 +831,54 @@ fn retryable_status(status: StatusCode) -> bool {
 #[derive(Deserialize)]
 struct TxBlockHashJson {
     blockhash: Option<BlockHash>,
+}
+
+/// Error codes of the node RPC
+const RPC_INVALID_ADDRESS_OR_KEY: i64 = -5;
+const RPC_IN_WARMUP: i64 = -28;
+
+#[derive(Deserialize)]
+struct RawTxReply {
+    result: Option<RawTxJson>,
+    error: Option<RpcErrorJson>,
+}
+
+#[derive(Deserialize)]
+struct RawTxJson {
+    hex: String,
+    blockhash: Option<BlockHash>,
+    confirmations: Option<u32>,
+    /// Missing if the block is stale
+    blocktime: Option<u32>,
+}
+
+impl RawTxJson {
+    fn block(&self) -> Option<TxBlock> {
+        Some(TxBlock {
+            hash: self.blockhash?,
+            confirmations: self.confirmations?,
+            time: self.blocktime?,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct RpcErrorJson {
+    code: i64,
+    message: String,
+}
+
+/// A transaction and its block, `None` if it's in the mempool or only in a stale block
+pub struct TxWithBlock {
+    pub tx: be::Transaction,
+    pub block: Option<TxBlock>,
+}
+
+/// The block of a transaction, with the confirmations seen by the node
+pub struct TxBlock {
+    pub hash: BlockHash,
+    pub confirmations: u32,
+    pub time: u32,
 }
 
 /// The height of a block and its txids, in the order of the block
