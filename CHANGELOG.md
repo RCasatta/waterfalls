@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-31
+
 ### Added
 
 - Multi-arch (amd64 and arm64) Docker images built with nix, published on tags
@@ -259,6 +261,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   RPC credentials are always required. Configurations still passing the removed options,
   as flags or environment variables, fail to start.
 
-[Unreleased]: https://github.com/Blockstream/waterfalls/compare/0.12.0...HEAD
+[Unreleased]: https://github.com/Blockstream/waterfalls/compare/0.13.0...HEAD
+[0.13.0]: https://github.com/Blockstream/waterfalls/compare/0.12.0...0.13.0
 [0.12.0]: https://github.com/Blockstream/waterfalls/compare/0.11.0...0.12.0
 [0.11.0]: https://github.com/Blockstream/waterfalls/compare/0.10.0...0.11.0
